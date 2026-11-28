@@ -764,6 +764,7 @@ mod tests {
             },
             heap_start: VirtAddr::new(0x1000_0000),
             heap_end: VirtAddr::new(0x2000_0000),
+            heap_break: VirtAddr::new(0x1000_0000),
             stack_start: VirtAddr::new(0x0000_7FFF_FFFF_0000),
             stack_end: VirtAddr::new(0x0000_8000_0000_0000),
         }

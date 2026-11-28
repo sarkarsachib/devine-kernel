@@ -3,6 +3,7 @@
 #include "../include/stdlib.h"
 #include "../include/stdio.h"
 #include "../include/term.h"
+#include "../include/dirent.h"
 
 // Forward declarations
 struct stat;
@@ -16,12 +17,24 @@ typedef unsigned long dev_t;
 typedef unsigned long ino_t;
 typedef long pid_t;
 
+extern int errno;
+
 // VFS shims: there is no userspace VFS client yet, so stdio falls back to
 // these placeholders. Defined further down.
 static int vfs_open_stub(const char *pathname, unsigned int flags);
 static int vfs_close_stub(unsigned int fd);
 static long vfs_read_stub(unsigned int fd, unsigned long size, void *buf);
 static long vfs_write_stub(unsigned int fd, unsigned long size, const void *buf);
+
+/* stdin/stdout/stderr are magic (FILE*)1..3 rather than real structs:
+   they map onto fds 0..2. */
+static int stream_fd(FILE *stream) {
+    long v = (long)stream;
+    if (v >= 1 && v <= 3) {
+        return (int)(v - 1);
+    }
+    return stream->fd;
+}
 
 #define SYS_EXIT   0
 #define SYS_FORK   1
@@ -37,6 +50,8 @@ static long vfs_write_stub(unsigned int fd, unsigned long size, const void *buf)
 #define SYS_OPEN   11
 #define SYS_CLOSE  12
 #define SYS_PIPE   13
+#define SYS_GETDENTS 14
+#define SYS_STAT   26
 #define SYS_DUP2   23
 
 static long __syscall6(long number, long a1, long a2, long a3, long a4, long a5, long a6) {
@@ -68,23 +83,45 @@ static long __syscall6(long number, long a1, long a2, long a3, long a4, long a5,
 // Enhanced memory management
 static void *heap_start = NULL;
 static void *heap_current = NULL;
+static void *heap_end = NULL;
+
+// Ask the kernel to move the break so `total_size` more bytes fit. The whole
+// per-process heap window is mapped at exec, so this only moves a boundary; a
+// request past the window is refused and malloc reports failure.
+static int heap_reserve(size_t total_size) {
+    if (heap_current + total_size <= heap_end) {
+        return 0;
+    }
+    char *want = (char *)(heap_end ? heap_end : heap_start) + total_size;
+    long got = __syscall6(SYS_BRK, (long)want, 0, 0, 0, 0, 0);
+    if ((char *)got != want) {
+        return -1;
+    }
+    heap_end = want;
+    return 0;
+}
 
 void *malloc(size_t size) {
     if (!heap_start) {
-        heap_start = __syscall6(SYS_BRK, 0, 0, 0, 0, 0, 0);
+        heap_start = (void *)__syscall6(SYS_BRK, 0, 0, 0, 0, 0, 0);
         heap_current = heap_start;
+        heap_end = heap_start;
     }
-    
-    // Simple first-fit allocator
-    size_t total_size = size + sizeof(size_t); // Store size at beginning
-    if (heap_current + total_size > heap_start + 4096) { // 4KB heap for now
+
+    // Simple bump allocator; the size header keeps every block 8-byte aligned.
+    size_t total_size = size + sizeof(size_t);
+    if (total_size < size) {
         return NULL;
     }
-    
+    total_size = (total_size + 7) & ~(size_t)7;
+    if (heap_reserve(total_size) != 0) {
+        return NULL;
+    }
+
     void *ptr = heap_current;
-    *(size_t*)ptr = size;
-    heap_current += total_size;
-    return (char*)ptr + sizeof(size_t);
+    *(size_t *)ptr = size;
+    heap_current = (char *)ptr + total_size;
+    return (char *)ptr + sizeof(size_t);
 }
 
 void free(void *ptr) {
@@ -437,13 +474,13 @@ int fclose(FILE *stream) {
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     size_t total = size * nmemb;
-    long bytes = vfs_read_stub(stream->fd, total, ptr);
+    long bytes = vfs_read_stub(stream_fd(stream), total, ptr);
     return (bytes > 0) ? bytes / size : 0;
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     size_t total = size * nmemb;
-    long bytes = vfs_write_stub(stream->fd, total, ptr);
+    long bytes = vfs_write_stub(stream_fd(stream), total, ptr);
     return (bytes > 0) ? bytes / size : 0;
 }
 
@@ -451,7 +488,7 @@ char *fgets(char *s, int size, FILE *stream) {
     int i = 0;
     while (i < size - 1) {
         char c;
-        if (vfs_read_stub(stream->fd, 1, &c) <= 0) {
+        if (vfs_read_stub(stream_fd(stream), 1, &c) <= 0) {
             break;
         }
         s[i++] = c;
@@ -465,7 +502,7 @@ char *fgets(char *s, int size, FILE *stream) {
 
 int fputs(const char *s, FILE *stream) {
     size_t len = strlen(s);
-    long written = vfs_write_stub(stream->fd, len, s);
+    long written = vfs_write_stub(stream_fd(stream), len, s);
     return (written == (long)len) ? 0 : EOF;
 }
 
@@ -843,7 +880,7 @@ int vprintf(const char *format, va_list args) {
 int vfprintf(FILE *stream, const char *format, va_list args) {
     char buffer[256];
     int written = vsnprintf(buffer, sizeof(buffer), format, args);
-    vfs_write_stub(stream->fd, written, buffer);
+    vfs_write_stub(stream_fd(stream), written, buffer);
     return written;
 }
 
@@ -1047,7 +1084,7 @@ void clearerr(FILE *stream) {
 
 int getc(FILE *stream) {
     char c;
-    if (vfs_read_stub(stream->fd, 1, &c) > 0) {
+    if (vfs_read_stub(stream_fd(stream), 1, &c) > 0) {
         return (int)(unsigned char)c;
     }
     return EOF;
@@ -1059,7 +1096,7 @@ int fgetc(FILE *stream) {
 
 int putc(int c, FILE *stream) {
     char ch = (char)c;
-    if (vfs_write_stub(stream->fd, 1, &ch) > 0) {
+    if (vfs_write_stub(stream_fd(stream), 1, &ch) > 0) {
         return c;
     }
     return EOF;
@@ -1194,52 +1231,105 @@ int dup(int oldfd) {
     return 3; // Next available fd
 }
 
-// Missing dirent.h functions
-struct dirent {
-    long d_ino;
-    unsigned long d_off;
-    unsigned short d_reclen;
-    char d_name[256];
-};
+int open(const char *pathname, int flags) {
+    long ret = __syscall6(SYS_OPEN, (long)pathname, flags, 0, 0, 0, 0);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
+    return (int)ret;
+}
 
-typedef struct {
-    void *handle;
-    struct dirent entry;
-} DIR;
+static long getdents(int fd, void *buf, unsigned long len) {
+    long ret = __syscall6(SYS_GETDENTS, fd, (long)buf, (long)len, 0, 0, 0);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
+    return ret;
+}
 
 DIR *opendir(const char *name) {
-    (void)name;
+    int fd = open(name, 0);
+    if (fd < 0) {
+        return NULL;
+    }
+
     DIR *dir = malloc(sizeof(DIR));
+    if (!dir) {
+        close(fd);
+        errno = 12; /* ENOMEM */
+        return NULL;
+    }
+
+    dir->fd = fd;
+    dir->pos = 0;
+    dir->nread = 0;
     return dir;
 }
 
 struct dirent *readdir(DIR *dirp) {
-    (void)dirp;
-    // Simple implementation - return dummy entry
-    static struct dirent dummy;
-    dummy.d_ino = 1;
-    strcpy(dummy.d_name, ".");
-    return &dummy;
+    if (!dirp) {
+        return NULL;
+    }
+
+    if (dirp->pos >= (unsigned long)dirp->nread) {
+        long n = getdents(dirp->fd, dirp->buf, sizeof(dirp->buf));
+        if (n <= 0) {
+            return NULL;
+        }
+        dirp->nread = n;
+        dirp->pos = 0;
+    }
+
+    const unsigned char *rec = (const unsigned char *)dirp->buf + dirp->pos;
+    const unsigned long reclen = (unsigned long)rec[16] | ((unsigned long)rec[17] << 8);
+    if (reclen == 0) {
+        return NULL;
+    }
+
+    dirp->entry.d_ino = *(const unsigned long *)rec;
+    dirp->entry.d_off = *(const unsigned long *)(rec + 8);
+    dirp->entry.d_reclen = (unsigned short)reclen;
+    dirp->entry.d_type = rec[18];
+
+    const char *name = (const char *)rec + 20;
+    size_t i = 0;
+    while (i + 1 < sizeof(dirp->entry.d_name) && name[i]) {
+        dirp->entry.d_name[i] = name[i];
+        i++;
+    }
+    dirp->entry.d_name[i] = 0;
+
+    dirp->pos += reclen;
+    return &dirp->entry;
 }
 
 int closedir(DIR *dirp) {
+    if (!dirp) {
+        return -1;
+    }
+    close(dirp->fd);
     free(dirp);
     return 0;
 }
 
 // Missing sys/stat.h functions
 int stat(const char *pathname, struct stat *statbuf) {
-    (void)pathname;
-    (void)statbuf;
-    // Simple implementation
+    long ret = __syscall6(SYS_STAT, (long)pathname, (long)statbuf, 0, 0, 0, 0);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
     return 0;
 }
 
 int fstat(int fd, struct stat *statbuf) {
     (void)fd;
     (void)statbuf;
-    // Simple implementation
-    return 0;
+    // No fstat syscall yet; report failure rather than a fake success.
+    errno = 38; /* ENOSYS */
+    return -1;
 }
 
 int mkdir(const char *pathname, mode_t mode) {
@@ -1441,10 +1531,7 @@ static long vfs_read_stub(unsigned int fd, unsigned long size, void *buf) {
 }
 
 static long vfs_write_stub(unsigned int fd, unsigned long size, const void *buf) {
-    (void)fd;
-    (void)size;
-    (void)buf;
-    return 0;
+    return write((int)fd, buf, (size_t)size);
 }
 
 // Forward declaration for ssize_t

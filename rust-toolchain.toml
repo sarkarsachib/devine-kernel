@@ -1,0 +1,9 @@
+[toolchain]
+# The kernel builds with `-Zjson-target-spec` and `-Z build-std`, so it needs a
+# nightly toolchain. Pin it so a rustup update cannot silently change the
+# compiler under the build. Bump this date deliberately, then rebuild both
+# targets.
+channel = "nightly-2026-11-25"
+profile = "minimal"
+components = ["rust-src", "llvm-tools"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

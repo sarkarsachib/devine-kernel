@@ -187,6 +187,7 @@ static ALLOCATOR: LockedHeap = LockedHeap::new();
 #[cfg(test)]
 static ALLOCATOR: LockedHeap = LockedHeap::new();
 
+
 pub fn init_heap() {
     unsafe {
         let start = core::ptr::addr_of_mut!(HEAP.0) as usize;

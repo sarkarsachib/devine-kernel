@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+int open(const char *pathname, int flags);
+
 long write(int fd, const void *buf, size_t len);
 long read(int fd, void *buf, size_t len);
 int fork(void);

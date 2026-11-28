@@ -34,9 +34,11 @@ pub mod entry;
 #[repr(i32)]
 pub enum Errno {
     EPERM = 1,
+    ENOENT = 2,
     ESRCH = 3,
     ENOMEM = 12,
     EFAULT = 14,
+    ENOTDIR = 20,
     EINVAL = 22,
     EBADF = 9,
     ENOSYS = 38,
@@ -121,6 +123,7 @@ pub const SYS_READ: usize = 10;
 pub const SYS_OPEN: usize = 11;
 pub const SYS_CLOSE: usize = 12;
 pub const SYS_PIPE: usize = 13;
+pub const SYS_GETDENTS: usize = 14;
 pub const SYS_IOCTL: usize = 15;
 pub const SYS_YIELD: usize = 16;
 pub const SYS_NANOSLEEP: usize = 17;
@@ -132,6 +135,7 @@ pub const SYS_SYSFS_READ: usize = 22;
 pub const SYS_DUP2: usize = 23;
 pub const SYS_DEBUG_LOG: usize = 24;
 pub const SYS_SYSFS_WRITE: usize = 25;
+pub const SYS_STAT: usize = 26;
 
 pub const SYSCALL_MAX: usize = 32;
 
@@ -227,7 +231,7 @@ pub static SYSCALL_TABLE: [SyscallDescriptor; SYSCALL_MAX] = [
     SyscallDescriptor {
         number: SYS_OPEN,
         name: "open",
-        handler: sys_unimplemented,
+        handler: sys_open,
         max_caller_ring: PrivilegeLevel::Ring3,
         required_capabilities: CAP_NONE,
         args: arg_spec(SyscallArgKind::CStringPtr, SyscallArgKind::Flags, SyscallArgKind::Flags, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
@@ -250,12 +254,12 @@ pub static SYSCALL_TABLE: [SyscallDescriptor; SYSCALL_MAX] = [
     },
     // 14 reserved
     SyscallDescriptor {
-        number: 14,
-        name: "reserved14",
-        handler: sys_unimplemented,
+        number: SYS_GETDENTS,
+        name: "getdents",
+        handler: sys_getdents,
         max_caller_ring: PrivilegeLevel::Ring3,
         required_capabilities: CAP_NONE,
-        args: arg_spec(SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
+        args: arg_spec(SyscallArgKind::Fd, SyscallArgKind::Ptr, SyscallArgKind::Len, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
         number: SYS_IOCTL,
@@ -347,12 +351,12 @@ pub static SYSCALL_TABLE: [SyscallDescriptor; SYSCALL_MAX] = [
     },
     // 26..31 reserved
     SyscallDescriptor {
-        number: 26,
-        name: "reserved26",
-        handler: sys_unimplemented,
+        number: SYS_STAT,
+        name: "stat",
+        handler: sys_stat,
         max_caller_ring: PrivilegeLevel::Ring3,
         required_capabilities: CAP_NONE,
-        args: arg_spec(SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
+        args: arg_spec(SyscallArgKind::CStringPtr, SyscallArgKind::Ptr, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
         number: 27,
@@ -460,13 +464,23 @@ pub fn handle_syscall(syscall_number: usize, args: SyscallArgs) -> SyscallResult
     debug_assert_eq!(descriptor.number, syscall_number);
 
     let (_, thread) = current_thread_snapshot()?;
-    let process = process::get_process(thread.process_id).ok_or(Errno::ESRCH)?;
 
-    if !process.security.is_privileged_enough(descriptor.max_caller_ring) {
-        return Err(Errno::EPERM);
-    }
+    // Read only the fields the policy needs. Cloning the `Process` here copied
+    // its loaded image (tens of kilobytes) on every syscall, and the calls that
+    // never return to this frame -- exec, exit, a blocking wait -- abandoned
+    // that copy on a dead stack: a live leak of one image per external command.
+    let (privileged, capable) = {
+        let table = process::PROCESS_TABLE.lock();
+        let process = table.get_process(thread.process_id).ok_or(Errno::ESRCH)?;
+        (
+            process.security.is_privileged_enough(descriptor.max_caller_ring),
+            process
+                .security
+                .has_capabilities(descriptor.required_capabilities),
+        )
+    };
 
-    if !process.security.has_capabilities(descriptor.required_capabilities) {
+    if !privileged || !capable {
         return Err(Errno::EPERM);
     }
 
@@ -500,6 +514,9 @@ fn sys_exit(args: SyscallArgs) -> SyscallResult {
     Ok(args.a1)
 }
 
+
+
+
 fn sys_fork(_: SyscallArgs) -> SyscallResult {
     let (_, thread) = current_thread_snapshot()?;
     let parent_process = process::get_process(thread.process_id).ok_or(Errno::ESRCH)?;
@@ -528,6 +545,10 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
             let (stack_bottom, stack_top) = loader::stack_window(child_pid);
             child.address_space.stack_start = VirtAddr::new(stack_bottom);
             child.address_space.stack_end = VirtAddr::new(stack_top);
+            let (heap_bottom, heap_top) = loader::heap_window(child_pid);
+            child.address_space.heap_start = VirtAddr::new(heap_bottom);
+            child.address_space.heap_end = VirtAddr::new(heap_top);
+            child.address_space.heap_break = VirtAddr::new(heap_bottom);
         }
         if let Some(parent) = table.get_process_mut(parent_process.id) {
             parent.children.push(child_pid);
@@ -557,6 +578,10 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
             let mut ctx = parent_ctx;
             ctx.rax = 0;
             ctx.rsp = child_rsp;
+            // rsp is not the only register that can still name the parent's
+            // stack; move the rest into the child's copy too.
+            #[cfg(target_arch = "x86_64")]
+            rebase_fork_registers(parent_process.id, child_pid, &mut ctx);
             child.context = ctx;
             child.user_stack = Some(VirtAddr::new(child_rsp));
         }
@@ -607,25 +632,69 @@ fn fork_stack_window(
     Ok(child_rsp)
 }
 
+/// Rebase the callee-saved registers that still address the parent's stack
+/// window into the child's copy of it.
+///
+/// `fork_stack_window` copies the stack and moves `rsp`, but the registers the
+/// caller saved across the `syscall` boundary can still hold parent-stack
+/// addresses: `rbp` (a frame pointer, or a spilled address) and the
+/// callee-saved `rbx`, `r12`-`r15`. Left alone, the child dereferences the
+/// parent's window as soon as it uses one. Anything inside the parent's window
+/// is moved by the window delta, so it names the same byte of the child's copy.
+///
+/// Pointer *values stored in the copied stack* (argv arrays and locals built
+/// before the fork) cannot be fixed without guessing which words are pointers.
+/// They still rely on the parent-window allowance in `validate_user_range`.
+/// The complete fix is for the child to keep the parent's virtual addresses
+/// with copy-on-write pages, which is impossible while every process shares
+/// the single boot identity map.
+#[cfg(target_arch = "x86_64")]
+fn rebase_fork_registers(
+    parent: process::ProcessId,
+    child: process::ProcessId,
+    ctx: &mut crate::process::Context,
+) {
+    let (parent_bottom, parent_top) = loader::stack_window(parent);
+    let (child_bottom, _) = loader::stack_window(child);
+    let delta = child_bottom.wrapping_sub(parent_bottom);
+
+    for reg in [
+        &mut ctx.rbp,
+        &mut ctx.rbx,
+        &mut ctx.r12,
+        &mut ctx.r13,
+        &mut ctx.r14,
+        &mut ctx.r15,
+    ] {
+        if *reg >= parent_bottom && *reg < parent_top {
+            *reg = (*reg).wrapping_add(delta);
+        }
+    }
+}
+
 fn sys_exec(args: SyscallArgs) -> SyscallResult {
     let (tid, thread) = current_thread_snapshot()?;
     let arch = current_arch();
 
-    let path = if args.a1 == 0 {
-        String::from("/sbin/init")
-    } else {
-        read_user_cstring(args.a1)?
-    };
+    // `exec` never returns to this frame: `resume_current` jumps into the new
+    // image. Every allocation made to load it (the path, the argv strings,
+    // the argument-pointer vector, the loader's buffers) must therefore be
+    // released before the jump, or each exec leaks its whole working set.
+    let (entry, user_sp) = {
+        let path = if args.a1 == 0 {
+            String::from("/sbin/init")
+        } else {
+            read_user_cstring(args.a1)?
+        };
 
-    let mut argv = read_user_string_array(args.a2)?;
-    if argv.is_empty() {
-        argv.push(path.clone());
-    }
-    let argv_refs = argv.iter().map(|arg| arg.as_str()).collect::<Vec<_>>();
+        let mut argv = read_user_string_array(args.a2)?;
+        if argv.is_empty() {
+            argv.push(path.clone());
+        }
+        let argv_refs = argv.iter().map(|arg| arg.as_str()).collect::<Vec<_>>();
 
-    let image = userspace::lookup(&path, arch).ok_or(Errno::ESRCH)?;
+        let image = userspace::lookup(&path, arch).ok_or(Errno::ESRCH)?;
 
-    let loaded = {
         let mut table = process::PROCESS_TABLE.lock();
         let env_refs: &[&str] = &["TERM=vt100", "COLORTERM=truecolor"];
         let process = table.get_process_mut(thread.process_id).ok_or(Errno::ESRCH)?;
@@ -636,8 +705,8 @@ fn sys_exec(args: SyscallArgs) -> SyscallResult {
     {
         let mut threads = THREAD_TABLE.lock();
         if let Some(current) = threads.get_thread_mut(tid) {
-            current.context = Context::new_user(loaded.entry_point, loaded.stack.user_sp);
-            current.user_stack = Some(loaded.stack.user_sp);
+            current.context = Context::new_user(entry, user_sp);
+            current.user_stack = Some(user_sp);
         }
     }
 
@@ -651,6 +720,9 @@ fn sys_exec(args: SyscallArgs) -> SyscallResult {
 fn sys_wait(args: SyscallArgs) -> SyscallResult {
     let (tid, thread) = current_thread_snapshot()?;
     let status_ptr = args.a2 as *mut i32;
+    if !status_ptr.is_null() {
+        validate_user_range(args.a2, core::mem::size_of::<i32>(), true)?;
+    }
 
     if let Some(zombie) = take_zombie(thread.process_id, args.a1) {
         if !status_ptr.is_null() {
@@ -704,6 +776,20 @@ fn sys_munmap(_: SyscallArgs) -> SyscallResult {
 }
 
 fn sys_brk(args: SyscallArgs) -> SyscallResult {
+    let pid = current_process_id()?;
+    let mut table = process::PROCESS_TABLE.lock();
+    let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
+    let start = process.address_space.heap_start.0;
+    let end = process.address_space.heap_end.0;
+    let current = process.address_space.heap_break.0;
+
+    // brk(0) asks for the current break. A request outside the window is
+    // refused by reporting the unchanged break; the window itself is mapped
+    // user writable at exec, so moving the break needs no page work.
+    if args.a1 == 0 || (args.a1 as u64) < start || (args.a1 as u64) > end {
+        return Ok(current as usize);
+    }
+    process.address_space.heap_break = VirtAddr::new(args.a1 as u64);
     Ok(args.a1)
 }
 
@@ -738,6 +824,7 @@ fn sys_write(args: SyscallArgs) -> SyscallResult {
     if len == 0 {
         return Ok(0);
     }
+    validate_user_range(buf, len, false)?;
 
     let pid = current_process_id()?;
     let mut table = process::PROCESS_TABLE.lock();
@@ -776,37 +863,83 @@ fn sys_read(args: SyscallArgs) -> SyscallResult {
     if len == 0 {
         return Ok(0);
     }
+    validate_user_range(buf, len, true)?;
 
-    let mut stdin = USER_STDIN.lock();
+    let pid = current_process_id()?;
 
-    // If buffer is empty, block until we get data from serial
-    if stdin.is_empty() {
-        drop(stdin);
-        // Cooperative kernel: the reader is the only runnable thread while it
-        // waits for input, so poll the UART directly instead of scheduling.
-        loop {
-            if let Some(byte) = SERIAL1.lock().try_receive() {
-                USER_STDIN.lock().push_back(byte);
-                break;
+    // Clone the handle so the filesystem read never runs with the process
+    // table locked; the offset is committed afterwards.
+    let object = {
+        let mut table = process::PROCESS_TABLE.lock();
+        let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
+        process
+            .file_descriptors
+            .get(fd)
+            .ok_or(Errno::EBADF)?
+            .object
+            .clone()
+    };
+
+    match object {
+        FdObject::File(handle) => {
+            if handle.is_dir {
+                return Err(Errno::EINVAL);
             }
-            core::hint::spin_loop();
-        }
-        stdin = USER_STDIN.lock();
-    }
-
-    let mut read = 0;
-    while read < len {
-        match stdin.pop_front() {
-            Some(byte) => {
-                unsafe {
-                    ((buf as *mut u8).add(read)).write(byte);
+            let dst = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
+            let read = crate::memfs::read(handle.ino, handle.offset, dst);
+            if read > 0 {
+                let mut table = process::PROCESS_TABLE.lock();
+                if let Some(process) = table.get_process_mut(pid) {
+                    if let Some(entry) = process.file_descriptors.get_mut(fd) {
+                        if let FdObject::File(handle) = &mut entry.object {
+                            handle.offset += read;
+                        }
+                    }
                 }
-                read += 1;
             }
-            None => break,
+            Ok(read)
         }
+        FdObject::Pipe(end) => {
+            if end.kind() != crate::process::PipeEndKind::Read {
+                return Err(Errno::EBADF);
+            }
+            let dst = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
+            Ok(end.read(dst))
+        }
+        FdObject::Stdin => {
+            let mut stdin = USER_STDIN.lock();
+
+            // If buffer is empty, block until we get data from serial
+            if stdin.is_empty() {
+                drop(stdin);
+                // Cooperative kernel: the reader is the only runnable thread while it
+                // waits for input, so poll the UART directly instead of scheduling.
+                loop {
+                    if let Some(byte) = SERIAL1.lock().try_receive() {
+                        USER_STDIN.lock().push_back(byte);
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                stdin = USER_STDIN.lock();
+            }
+
+            let mut read = 0;
+            while read < len {
+                match stdin.pop_front() {
+                    Some(byte) => {
+                        unsafe {
+                            ((buf as *mut u8).add(read)).write(byte);
+                        }
+                        read += 1;
+                    }
+                    None => break,
+                }
+            }
+            Ok(read)
+        }
+        _ => Err(Errno::EBADF),
     }
-    Ok(read)
 }
 
 fn sys_close(args: SyscallArgs) -> SyscallResult {
@@ -852,8 +985,104 @@ fn sys_ioctl(args: SyscallArgs) -> SyscallResult {
     }
 }
 
-fn sys_open(_path_ptr: usize, _flags: usize, _mode: usize) -> SyscallResult {
-    Err(SyscallError::InvalidSyscall)
+fn sys_open(args: SyscallArgs) -> SyscallResult {
+    let path = read_user_cstring(args.a1)?;
+    let (ino, _mode, is_dir) = crate::memfs::resolve(&path).ok_or(Errno::ENOENT)?;
+
+    let pid = current_process_id()?;
+    let mut table = process::PROCESS_TABLE.lock();
+    let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
+
+    let fd = process.file_descriptors.allocate(
+        0,
+        true,
+        FdObject::File(crate::process::FileHandle {
+            ino,
+            offset: 0,
+            is_dir,
+        }),
+    );
+    Ok(fd as usize)
+}
+
+fn sys_getdents(args: SyscallArgs) -> SyscallResult {
+    let fd = args.a1 as u32;
+    let buf = args.a2;
+    let len = args.a3;
+
+    validate_user_range(buf, len, true)?;
+
+    let pid = current_process_id()?;
+    let mut table = process::PROCESS_TABLE.lock();
+    let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
+    let entry = process.file_descriptors.get_mut(fd).ok_or(Errno::EBADF)?;
+    let FdObject::File(handle) = &mut entry.object else {
+        return Err(Errno::EBADF);
+    };
+    if !handle.is_dir {
+        return Err(Errno::ENOTDIR);
+    }
+
+    // Record layout: ino u64, next offset u64, reclen u16, type u8, pad, name.
+    const HEADER: usize = 20;
+    let mut written = 0usize;
+    loop {
+        let Some(dir_entry) = crate::memfs::dir_entry(handle.ino, handle.offset) else {
+            break;
+        };
+        let name = dir_entry.name.as_bytes();
+        let reclen = (HEADER + name.len() + 1 + 7) & !7;
+        if written + reclen > len {
+            break;
+        }
+
+        let base = unsafe { (buf as *mut u8).add(written) };
+        unsafe {
+            core::ptr::write_bytes(base, 0, reclen);
+            core::ptr::write_unaligned(base as *mut u64, dir_entry.ino);
+            core::ptr::write_unaligned(
+                (base as *mut u64).add(1),
+                (handle.offset + 1) as u64,
+            );
+            core::ptr::write_unaligned(base.add(16) as *mut u16, reclen as u16);
+            *base.add(18) = dir_entry.entry_type;
+            core::ptr::copy_nonoverlapping(name.as_ptr(), base.add(HEADER), name.len());
+        }
+
+        written += reclen;
+        handle.offset += 1;
+    }
+
+    Ok(written)
+}
+
+fn sys_stat(args: SyscallArgs) -> SyscallResult {
+    let path = read_user_cstring(args.a1)?;
+    let stat = crate::memfs::stat(&path).ok_or(Errno::ENOENT)?;
+    let out = args.a2 as *mut u8;
+    if out.is_null() {
+        return Err(Errno::EINVAL);
+    }
+    validate_user_range(args.a2, STAT_SIZE, true)?;
+
+    // Mirrors `struct stat` in userspace/libc/include/sys/stat.h.
+    unsafe {
+        core::ptr::write_unaligned(out as *mut u64, 0);
+        core::ptr::write_unaligned((out as *mut u64).add(1), stat.ino);
+        core::ptr::write_unaligned((out as *mut u32).add(4), stat.mode);
+        core::ptr::write_unaligned((out as *mut u32).add(5), stat.nlink);
+        core::ptr::write_unaligned((out as *mut u32).add(6), 0);
+        core::ptr::write_unaligned((out as *mut u32).add(7), 0);
+        core::ptr::write_unaligned((out as *mut u64).add(4), 0);
+        core::ptr::write_unaligned((out as *mut u64).add(5), stat.size);
+        core::ptr::write_unaligned((out as *mut u64).add(6), 512);
+        core::ptr::write_unaligned((out as *mut u64).add(7), (stat.size + 511) / 512);
+        core::ptr::write_unaligned((out as *mut u64).add(8), 0);
+        core::ptr::write_unaligned((out as *mut u64).add(9), 0);
+        core::ptr::write_unaligned((out as *mut u64).add(10), 0);
+    }
+
+    Ok(0)
 }
 
 fn sys_pipe(args: SyscallArgs) -> SyscallResult {
@@ -861,6 +1090,7 @@ fn sys_pipe(args: SyscallArgs) -> SyscallResult {
     if pipefd_ptr.is_null() {
         return Err(Errno::EINVAL);
     }
+    validate_user_range(args.a1, 2 * core::mem::size_of::<u32>(), true)?;
 
     let pid = current_process_id()?;
     let (read_end, write_end) = PipeEnd::new_pair();
@@ -916,6 +1146,66 @@ pub fn take_stdout() -> Vec<u8> {
     drained
 }
 
+/// Largest `struct stat` the kernel writes; mirrors
+/// `userspace/libc/include/sys/stat.h`, whose last field ends at byte 88.
+const STAT_SIZE: usize = 88;
+
+/// Reject a user pointer that does not point inside one of the current
+/// process's user windows: an ELF load segment, its stack window or its heap
+/// window.
+///
+/// There is no per-process page table (every process shares the boot identity
+/// map), so a page-table walk would also bless kernel addresses. Checking the
+/// ranges the loader handed to this pid is what actually constrains a user
+/// pointer.
+///
+/// `write` additionally requires a writable image segment; stack and heap
+/// windows are always mapped read-write.
+fn validate_user_range(ptr: usize, len: usize, write: bool) -> Result<(), Errno> {
+    if len == 0 {
+        return Ok(());
+    }
+    let start = ptr as u64;
+    let end = start.checked_add(len as u64).ok_or(Errno::EFAULT)?;
+
+    let pid = current_process_id()?;
+    let table = process::PROCESS_TABLE.lock();
+    let process = table.get_process(pid).ok_or(Errno::ESRCH)?;
+
+    let (stack_bottom, stack_top) = loader::stack_window(pid);
+    let (heap_bottom, heap_top) = loader::heap_window(pid);
+    if (start >= stack_bottom && end <= stack_top) || (start >= heap_bottom && end <= heap_top) {
+        return Ok(());
+    }
+
+    if let Some(image) = process.image.as_ref() {
+        for segment in &image.segments {
+            let seg_start = segment.vaddr.0;
+            let seg_end = seg_start + segment.mem_size as u64;
+            if start >= seg_start && end <= seg_end {
+                if write && !segment.flags.contains(crate::memory::paging::PageFlags::WRITABLE) {
+                    return Err(Errno::EFAULT);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // A forked child continues on a duplicate of its parent's stack, so locals
+    // and arguments it computed before the fork still address the parent's
+    // window. Accept that window for as long as the parent exists; the fork
+    // copy keeps the parent's own stack private, so this does not let one
+    // process reach an unrelated process's memory.
+    if let Some(parent) = process.parent {
+        let (parent_bottom, parent_top) = loader::stack_window(parent);
+        if start >= parent_bottom && end <= parent_top {
+            return Ok(());
+        }
+    }
+
+    Err(Errno::EFAULT)
+}
+
 fn read_user_cstring(ptr: usize) -> Result<String, Errno> {
     if ptr == 0 {
         return Err(Errno::EINVAL);
@@ -924,7 +1214,11 @@ fn read_user_cstring(ptr: usize) -> Result<String, Errno> {
     let mut bytes = Vec::new();
     let mut offset = 0usize;
     loop {
-        let byte = unsafe { ((ptr as *const u8).add(offset)).read() };
+        // Validate each byte before reading it: the pointer may run off the
+        // end of the user's window before the terminating NUL appears.
+        let addr = ptr.checked_add(offset).ok_or(Errno::EFAULT)?;
+        validate_user_range(addr, 1, false)?;
+        let byte = unsafe { (addr as *const u8).read() };
         if byte == 0 {
             break;
         }
@@ -948,7 +1242,11 @@ fn read_user_string_array(ptr: usize) -> Result<Vec<String>, Errno> {
     let mut result = Vec::new();
     let mut index = 0usize;
     loop {
-        let entry_ptr = unsafe { *((ptr as *const usize).add(index)) };
+        let slot = ptr
+            .checked_add(index * core::mem::size_of::<usize>())
+            .ok_or(Errno::EFAULT)?;
+        validate_user_range(slot, core::mem::size_of::<usize>(), false)?;
+        let entry_ptr = unsafe { *(slot as *const usize) };
         if entry_ptr == 0 {
             break;
         }

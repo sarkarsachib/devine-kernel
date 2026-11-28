@@ -161,6 +161,16 @@ pub enum FdObject {
     Stdout,
     Stderr,
     Pipe(PipeEnd),
+    /// A file or directory in the kernel's in-memory filesystem. `offset` is a
+    /// byte offset for regular files and an entry index for directories.
+    File(FileHandle),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FileHandle {
+    pub ino: u64,
+    pub offset: usize,
+    pub is_dir: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +213,10 @@ impl FileDescriptorTable {
 
     pub fn get(&self, fd: u32) -> Option<&FileDescriptorEntry> {
         self.entries.iter().find(|entry| entry.fd == fd)
+    }
+
+    pub fn get_mut(&mut self, fd: u32) -> Option<&mut FileDescriptorEntry> {
+        self.entries.iter_mut().find(|entry| entry.fd == fd)
     }
 
     pub fn remove(&mut self, fd: u32) -> bool {
@@ -261,6 +275,7 @@ pub struct AddressSpace {
     pub page_table_frame: Frame,
     pub heap_start: VirtAddr,
     pub heap_end: VirtAddr,
+    pub heap_break: VirtAddr,
     pub stack_start: VirtAddr,
     pub stack_end: VirtAddr,
 }
@@ -271,6 +286,7 @@ impl AddressSpace {
             page_table_frame,
             heap_start: VirtAddr::new(0x0000_1000_0000_0000),
             heap_end: VirtAddr::new(0x0000_1000_1000_0000),
+            heap_break: VirtAddr::new(0x0000_1000_0000_0000),
             stack_start: VirtAddr::new(0x0000_7FFF_FFFF_0000),
             stack_end: VirtAddr::new(0x0000_8000_0000_0000),
         }
@@ -282,6 +298,7 @@ impl AddressSpace {
             page_table_frame: frame,
             heap_start: self.heap_start,
             heap_end: self.heap_end,
+            heap_break: self.heap_break,
             stack_start: self.stack_start,
             stack_end: self.stack_end,
         })
@@ -381,6 +398,7 @@ impl ProcessTable {
 }
 
 pub static PROCESS_TABLE: Mutex<ProcessTable> = Mutex::new(ProcessTable::new());
+
 
 pub fn create_process(
     name: String,

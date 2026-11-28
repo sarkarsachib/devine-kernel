@@ -3,6 +3,7 @@
 #include "../../libc/include/stdio.h"
 #include "../../libc/include/term.h"
 #include "../../libc/include/sys/stat.h"
+#include "../../libc/include/dirent.h"
 #include <stdarg.h>
 
 #define LS_MAX_LINE_LENGTH 4096
@@ -175,48 +176,127 @@ static void print_long_format(const char *filename, const char *path, ls_options
     }
 }
 
-// Print short format
-static void print_short_format(const char *filename, ls_options_t *opts) {
-    (void)opts; // Future: implement based on actual file info
-    printf("%s\n", filename);
+// Join a directory and entry name into `out`.
+static void join_path(const char *dir, const char *name, char *out, size_t out_len) {
+    size_t d = strlen(dir);
+    int need_sep = d > 0 && dir[d - 1] != '/';
+    size_t i = 0;
+
+    while (i + 1 < out_len && i < d) {
+        out[i] = dir[i];
+        i++;
+    }
+    if (need_sep && i + 1 < out_len) {
+        out[i++] = '/';
+    }
+    size_t j = 0;
+    while (i + 1 < out_len && name[j]) {
+        out[i++] = name[j++];
+    }
+    out[i] = 0;
+}
+
+// Print one entry: name plus optional colour and type indicator.
+static void print_entry(const char *name, const char *full_path, ls_options_t *opts) {
+    struct stat st;
+    int have_stat = stat(full_path, &st) == 0;
+
+    if (opts->color != COLOR_NONE && name[0] != '\0') {
+        const char *color = have_stat ? get_file_color(name, st.st_mode) : "";
+        if (color && color[0]) {
+            printf("%s%s%s", color, name, COLOR_RESET);
+        } else {
+            printf("%s", name);
+        }
+    } else {
+        printf("%s", name);
+    }
+
+    if (opts->show_indicator && have_stat) {
+        const char *indicator = file_type_indicator(st.st_mode);
+        if (indicator && indicator[0]) {
+            printf("%s", indicator);
+        }
+    }
+
+    printf("\n");
+}
+
+// Enumerate `dir_path` through the kernel's syscalls.
+static int list_dir(const char *dir_path, ls_options_t *opts) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) {
+        fprintf(stderr, "ls: cannot open directory '%s'\n", dir_path);
+        return -1;
+    }
+
+    char full_path[256];
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (name[0] == '\0') {
+            continue;
+        }
+        if (!opts->list_all && name[0] == '.') {
+            continue;
+        }
+
+        join_path(dir_path, name, full_path, sizeof(full_path));
+
+        if (opts->long_format) {
+            print_long_format(name, full_path, opts);
+        } else {
+            print_entry(name, full_path, opts);
+        }
+    }
+
+    closedir(dir);
+    return 0;
+}
+
+static int list_path(const char *path, ls_options_t *opts) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        fprintf(stderr, "ls: cannot access '%s'\n", path);
+        return -1;
+    }
+
+    if (S_ISDIR(st.st_mode)) {
+        return list_dir(path, opts);
+    }
+
+    if (opts->long_format) {
+        print_long_format(path, path, opts);
+    } else {
+        print_entry(path, path, opts);
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
     ls_options_t opts;
     int start_index;
-    
+
     parse_ls_options(argc, argv, &opts, &start_index);
-    
+
     if (argc == start_index) {
-        // No paths specified, use current directory
-        const char *paths[] = {"."};
-        for (int i = 0; i < 1; i++) {
-            if (opts.long_format) {
-                print_long_format(".", paths[i], &opts);
-            } else {
-                print_short_format(".", &opts);
-            }
+        return list_path(".", &opts) == 0 ? 0 : 1;
+    }
+
+    int status = 0;
+    int multiple = argc > start_index + 1;
+
+    for (int i = start_index; i < argc; i++) {
+        if (multiple) {
+            printf("%s:\n", argv[i]);
         }
-    } else {
-        // Process specified paths
-        for (int i = start_index; i < argc; i++) {
-            const char *path = argv[i];
-            
-            if (argc > start_index + 1) {
-                printf("%s:\n", path);
-            }
-            
-            if (opts.long_format) {
-                print_long_format(path, path, &opts);
-            } else {
-                print_short_format(path, &opts);
-            }
-            
-            if (i < argc - 1) {
-                printf("\n");
-            }
+        if (list_path(argv[i], &opts) != 0) {
+            status = 1;
+        }
+        if (multiple && i < argc - 1) {
+            printf("\n");
         }
     }
-    
-    return 0;
+
+    return status;
 }

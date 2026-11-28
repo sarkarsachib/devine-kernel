@@ -21,6 +21,7 @@ mod images {
     pub static CAT: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/cat.elf");
     pub static LS: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/ls.elf");
     pub static STRESS: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/stress.elf");
+    pub static PTRCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/ptrcheck.elf");
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -41,6 +42,17 @@ static PROGRAMS: &[UserspaceEntry] = &[
 ];
 
 pub fn lookup(path: &str, _arch: TargetArch) -> Option<&'static [u8]> {
+    // The pointer-validation probe exists only for x86_64: the aarch64
+    // userspace needs a cross toolchain this tree does not have.
+    #[cfg(target_arch = "x86_64")]
+    if path == "/usr/bin/ptrcheck" {
+        return if images::PTRCHECK.is_empty() {
+            None
+        } else {
+            Some(images::PTRCHECK)
+        };
+    }
+
     let entry = PROGRAMS.iter().find(|entry| entry.path == path)?;
     if entry.image.is_empty() {
         None

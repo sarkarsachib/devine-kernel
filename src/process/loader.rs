@@ -23,6 +23,15 @@ pub fn stack_window(pid: super::ProcessId) -> (u64, u64) {
     (top - PER_PROCESS, top)
 }
 
+/// Heap window for `pid`. Sits above the stack windows and stays inside the
+/// identity-mapped 4 GiB, so the pages can be marked user writable directly.
+pub fn heap_window(pid: super::ProcessId) -> (u64, u64) {
+    const TOP: u64 = 0x0200_0000;
+    const PER_PROCESS: u64 = 0x4_0000;
+    let top = TOP - (pid.0.saturating_sub(1) as u64) * PER_PROCESS;
+    (top - PER_PROCESS, top)
+}
+
 /// Replace `process`'s image with `image`: copy its load segments and argument
 /// stack into memory, mark those pages user-accessible, and record the image.
 pub fn exec_into_process(
@@ -31,10 +40,15 @@ pub fn exec_into_process(
     arch: TargetArch,
     argv: &[&str],
     envp: &[&str],
-) -> Result<LoadedImage, ElfLoaderError> {
+) -> Result<(VirtAddr, VirtAddr), ElfLoaderError> {
     let (bottom, top) = stack_window(process.id);
     process.address_space.stack_start = VirtAddr::new(bottom);
     process.address_space.stack_end = VirtAddr::new(top);
+
+    let (heap_bottom, heap_top) = heap_window(process.id);
+    process.address_space.heap_start = VirtAddr::new(heap_bottom);
+    process.address_space.heap_end = VirtAddr::new(heap_top);
+    process.address_space.heap_break = VirtAddr::new(heap_bottom);
 
     let loaded = load_executable(image, arch, &process.address_space, argv, envp)?;
 
@@ -76,8 +90,21 @@ pub fn exec_into_process(
             | crate::memory::paging::PageFlags::USER_ACCESSIBLE,
     )?;
 
-    process.image = Some(loaded.clone());
-    Ok(loaded)
+    mark_user(
+        heap_bottom,
+        (heap_top - heap_bottom) as usize,
+        crate::memory::paging::PageFlags::PRESENT
+            | crate::memory::paging::PageFlags::WRITABLE
+            | crate::memory::paging::PageFlags::USER_ACCESSIBLE,
+    )?;
+
+    // Store the image in one place. Returning a second copy of the whole
+    // image (every segment's bytes again) only to read `entry_point` and the
+    // stack pointer below would double the peak heap use of every exec.
+    let entry = loaded.entry_point;
+    let user_sp = loaded.stack.user_sp;
+    process.image = Some(loaded);
+    Ok((entry, user_sp))
 }
 
 pub(crate) fn mark_user(

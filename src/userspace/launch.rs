@@ -39,18 +39,18 @@ pub fn prepare(image: &[u8]) -> Result<UserEntry, &'static str> {
     )
     .ok_or("cannot create the init process")?;
 
-    let loaded = {
+    let (entry, user_sp) = {
         let mut table = crate::process::PROCESS_TABLE.lock();
         let process = table.get_process_mut(pid).ok_or("init process vanished")?;
         loader::exec_into_process(process, image, arch, &["/sbin/init"], &["TERM=vt100"])
             .map_err(|_| "ELF load failed")?
     };
 
-    let sp = VirtAddr::new(loaded.stack.user_sp.0);
+    let sp = VirtAddr::new(user_sp.0);
     let tid = crate::process::create_thread(
         pid,
         crate::process::Priority::Normal,
-        VirtAddr::new(loaded.entry_point.0),
+        VirtAddr::new(entry.0),
         sp,
         Some(sp),
     )
@@ -58,7 +58,7 @@ pub fn prepare(image: &[u8]) -> Result<UserEntry, &'static str> {
     crate::process::scheduler::set_current_thread(tid);
 
     Ok(UserEntry {
-        entry: loaded.entry_point.0,
+        entry: entry.0,
         stack: sp.0,
     })
 }
