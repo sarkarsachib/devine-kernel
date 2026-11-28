@@ -183,7 +183,7 @@ impl FileDescriptorTable {
     }
 
     pub fn inherit(&self) -> Self {
-        let entries = self
+        let entries: Vec<FileDescriptorEntry> = self
             .entries
             .iter()
             .filter(|entry| entry.inheritable)

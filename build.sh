@@ -6,6 +6,9 @@ ARCH=${1:-x86_64}
 BUILD_DIR="build/${ARCH}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# This crate uses JSON target specs plus `build-std`, which both need nightly.
+export PATH="$HOME/.cargo/bin:$PATH"
+
 mkdir -p "$BUILD_DIR"
 
 cd "$PROJECT_ROOT"
@@ -19,6 +22,7 @@ case "$ARCH" in
         
         # Build using custom target spec
         cargo build \
+            -Zjson-target-spec \
             --target x86_64-devine.json \
             --release \
             2>&1 | tee "$BUILD_DIR/build.log"
@@ -47,6 +51,7 @@ case "$ARCH" in
         
         # Build using custom target spec
         cargo build \
+            -Zjson-target-spec \
             --target aarch64-devine.json \
             --release \
             2>&1 | tee "$BUILD_DIR/build.log"

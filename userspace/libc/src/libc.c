@@ -16,6 +16,13 @@ typedef unsigned long dev_t;
 typedef unsigned long ino_t;
 typedef long pid_t;
 
+// VFS shims: there is no userspace VFS client yet, so stdio falls back to
+// these placeholders. Defined further down.
+static int vfs_open_stub(const char *pathname, unsigned int flags);
+static int vfs_close_stub(unsigned int fd);
+static long vfs_read_stub(unsigned int fd, unsigned long size, void *buf);
+static long vfs_write_stub(unsigned int fd, unsigned long size, const void *buf);
+
 #define SYS_EXIT   0
 #define SYS_FORK   1
 #define SYS_EXEC   2
@@ -110,6 +117,23 @@ void *realloc(void *ptr, size_t size) {
 }
 
 // Enhanced string functions
+void *memcpy(void *dest, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dest;
+    const unsigned char *s = (const unsigned char *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+    return dest;
+}
+
+void *memset(void *dest, int c, size_t n) {
+    unsigned char *d = (unsigned char *)dest;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = (unsigned char)c;
+    }
+    return dest;
+}
+
 void *memmove(void *dest, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dest;
     const unsigned char *s = (const unsigned char *)src;
@@ -144,6 +168,46 @@ char *strcpy(char *dest, const char *src) {
     while ((*dest++ = *src++)) {
     }
     return ret;
+}
+
+char *strncpy(char *dest, const char *src, size_t n) {
+    size_t i = 0;
+    for (; i < n && src[i]; i++) {
+        dest[i] = src[i];
+    }
+    for (; i < n; i++) {
+        dest[i] = '\0';
+    }
+    return dest;
+}
+
+int strcmp(const char *s1, const char *s2) {
+    const unsigned char *a = (const unsigned char *)s1;
+    const unsigned char *b = (const unsigned char *)s2;
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)*a - (int)*b;
+}
+
+int strncmp(const char *s1, const char *s2, size_t n) {
+    const unsigned char *a = (const unsigned char *)s1;
+    const unsigned char *b = (const unsigned char *)s2;
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i] || a[i] == 0) {
+            return (int)a[i] - (int)b[i];
+        }
+    }
+    return 0;
+}
+
+size_t strlen(const char *s) {
+    size_t len = 0;
+    while (s[len]) {
+        len++;
+    }
+    return len;
 }
 
 char *strcat(char *dest, const char *src) {
@@ -983,7 +1047,7 @@ void clearerr(FILE *stream) {
 
 int getc(FILE *stream) {
     char c;
-    if (vfs_read(stream->fd, 1, &c) > 0) {
+    if (vfs_read_stub(stream->fd, 1, &c) > 0) {
         return (int)(unsigned char)c;
     }
     return EOF;
@@ -995,7 +1059,7 @@ int fgetc(FILE *stream) {
 
 int putc(int c, FILE *stream) {
     char ch = (char)c;
-    if (vfs_write(stream->fd, 1, &ch) > 0) {
+    if (vfs_write_stub(stream->fd, 1, &ch) > 0) {
         return c;
     }
     return EOF;
@@ -1094,14 +1158,6 @@ void *bsearch(const void *key, const void *base, size_t nmemb, size_t size,
 #define WTERMSIG(status) ((status) & 0x7f)
 #define WSTOPSIG(status) (((status) >> 8) & 0xff)
 
-int waitpid(int pid, int *status, int options) {
-    (void)pid;
-    (void)status;
-    (void)options;
-    // Simple implementation - just call wait()
-    return wait(0);
-}
-
 // WEXITSTATUS is a macro, not a function
 int wait_status_exit_code(int status) {
     return ((status) >> 8) & 0xff;
@@ -1136,23 +1192,6 @@ int dup(int oldfd) {
     (void)oldfd;
     // Simple implementation - return new fd
     return 3; // Next available fd
-}
-
-int dup2(int oldfd, int newfd) {
-    (void)oldfd;
-    (void)newfd;
-    // Simple implementation
-    return newfd;
-}
-
-int close(int fd) {
-    return vfs_close(fd);
-}
-
-int pipe(int pipefd[2]) {
-    (void)pipefd;
-    // Simple implementation
-    return 0;
 }
 
 // Missing dirent.h functions
@@ -1382,13 +1421,7 @@ struct stat {
 #define S_IWOTH 00002
 #define S_IXOTH 00001
 
-// VFS function declarations (forward declarations)
-extern int vfs_open(const char *pathname, unsigned int flags);
-extern int vfs_close(unsigned int fd);
-extern long vfs_read(unsigned int fd, unsigned long size, void *buf);
-extern long vfs_write(unsigned int fd, unsigned long size, const void *buf);
-
-// VFS stub implementations for compilation
+// VFS stub implementations
 static int vfs_open_stub(const char *pathname, unsigned int flags) {
     (void)pathname;
     (void)flags;

@@ -42,6 +42,10 @@ codegen-units = 1
 [dependencies]
 spin = { version = "0.9", default-features = false, features = ["spin_mutex", "once"] }
 bitflags = "2.4"
+
+# Architecture-specific crates must only be pulled in for their own target;
+# `x86_64` does not even compile on aarch64.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = { version = "0.14", default-features = false, features = ["instructions", "inline_asm"] }
 
 [dev-dependencies]

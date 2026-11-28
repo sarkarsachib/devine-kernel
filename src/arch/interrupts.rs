@@ -13,6 +13,7 @@ pub fn init_timer() {
     }
 }
 
+#[no_mangle]
 pub extern "C" fn timer_interrupt_handler() {
     scheduler::tick();
     
@@ -92,7 +93,7 @@ pub static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 
 pub fn init_idt() {
     unsafe {
-        IDT[32].set_handler(timer_interrupt_wrapper as u64);
+        IDT[32].set_handler(timer_interrupt_wrapper as usize as u64);
         
         let idt_descriptor = IdtDescriptor {
             limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
@@ -107,6 +108,49 @@ pub fn init_idt() {
     }
 }
 
-extern "C" fn timer_interrupt_wrapper() {
-    timer_interrupt_handler();
+/// Assembly trampoline for IRQ0.
+///
+/// An interrupt gate entered from ring 0 leaves the interrupted CS/RFLAGS/RIP
+/// on the stack, so the handler has to leave through `iretq`, not `ret`.
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .global timer_interrupt_wrapper
+    .type timer_interrupt_wrapper, @function
+    .align 16
+timer_interrupt_wrapper:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+
+    // Keep the stack 16-byte aligned: the CPU pushed 5 qwords on entry, and
+    // nine registers are pushed here.
+    mov rbp, rsp
+    and rsp, -16
+
+    call timer_interrupt_handler
+
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+    .size timer_interrupt_wrapper, . - timer_interrupt_wrapper
+"#
+);
+
+extern "C" {
+    fn timer_interrupt_wrapper();
 }

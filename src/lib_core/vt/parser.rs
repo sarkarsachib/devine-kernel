@@ -59,6 +59,9 @@ impl Parser {
         match self.state {
             State::Ground => match byte {
                 0x00..=0x17 | 0x19 | 0x1C..=0x1F => callback(Action::Execute(byte)),
+                // CAN (0x18) and SUB (0x1A) abort any sequence in progress and
+                // are executed in the ground state.
+                0x18 | 0x1A => callback(Action::Execute(byte)),
                 0x1B => self.state = State::Escape,
                 0x20..=0x7F => callback(Action::Print(byte as char)),
                 // UTF-8 continuation bytes and other high bytes treated as print for now

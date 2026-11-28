@@ -36,6 +36,7 @@ pub enum Errno {
     EPERM = 1,
     ESRCH = 3,
     ENOMEM = 12,
+    EFAULT = 14,
     EINVAL = 22,
     EBADF = 9,
     ENOSYS = 38,
@@ -128,9 +129,9 @@ pub const SYS_IPC_RECV: usize = 19;
 pub const SYS_SHM_CREATE: usize = 20;
 pub const SYS_SHM_MAP: usize = 21;
 pub const SYS_SYSFS_READ: usize = 22;
-pub const SYS_SYSFS_WRITE: usize = 23;
-pub const SYS_DEBUG_LOG: usize = 24;
 pub const SYS_DUP2: usize = 23;
+pub const SYS_DEBUG_LOG: usize = 24;
+pub const SYS_SYSFS_WRITE: usize = 25;
 
 pub const SYSCALL_MAX: usize = 32;
 
@@ -240,15 +241,29 @@ pub static SYSCALL_TABLE: [SyscallDescriptor; SYSCALL_MAX] = [
         args: arg_spec(SyscallArgKind::Fd, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
-        number: SYS_IOCTL,
-        name: "ioctl",
-        handler: sys_ioctl,
         number: SYS_PIPE,
         name: "pipe",
         handler: sys_pipe,
         max_caller_ring: PrivilegeLevel::Ring3,
         required_capabilities: CAP_CONSOLE_IO,
         args: arg_spec(SyscallArgKind::Ptr, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
+    },
+    // 14 reserved
+    SyscallDescriptor {
+        number: 14,
+        name: "reserved14",
+        handler: sys_unimplemented,
+        max_caller_ring: PrivilegeLevel::Ring3,
+        required_capabilities: CAP_NONE,
+        args: arg_spec(SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
+    },
+    SyscallDescriptor {
+        number: SYS_IOCTL,
+        name: "ioctl",
+        handler: sys_ioctl,
+        max_caller_ring: PrivilegeLevel::Ring3,
+        required_capabilities: CAP_CONSOLE_IO,
+        args: arg_spec(SyscallArgKind::Fd, SyscallArgKind::Flags, SyscallArgKind::Ptr, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
         number: SYS_YIELD,
@@ -307,12 +322,12 @@ pub static SYSCALL_TABLE: [SyscallDescriptor; SYSCALL_MAX] = [
         args: arg_spec(SyscallArgKind::CStringPtr, SyscallArgKind::Ptr, SyscallArgKind::Len, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
-        number: SYS_SYSFS_WRITE,
-        name: "sysfs_write",
-        handler: sys_unimplemented,
+        number: SYS_DUP2,
+        name: "dup2",
+        handler: sys_dup2,
         max_caller_ring: PrivilegeLevel::Ring3,
-        required_capabilities: CAP_NONE,
-        args: arg_spec(SyscallArgKind::CStringPtr, SyscallArgKind::Ptr, SyscallArgKind::Len, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
+        required_capabilities: CAP_CONSOLE_IO,
+        args: arg_spec(SyscallArgKind::Fd, SyscallArgKind::Fd, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
         number: SYS_DEBUG_LOG,
@@ -323,30 +338,14 @@ pub static SYSCALL_TABLE: [SyscallDescriptor; SYSCALL_MAX] = [
         args: arg_spec(SyscallArgKind::Ptr, SyscallArgKind::Len, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
     SyscallDescriptor {
-        number: SYS_DUP2,
-        name: "dup2",
-        handler: sys_dup2,
-        max_caller_ring: PrivilegeLevel::Ring3,
-        required_capabilities: CAP_CONSOLE_IO,
-        args: arg_spec(SyscallArgKind::Fd, SyscallArgKind::Fd, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
-    },
-    // 24..31 reserved
-    SyscallDescriptor {
-        number: 24,
-        name: "reserved24",
+        number: SYS_SYSFS_WRITE,
+        name: "sysfs_write",
         handler: sys_unimplemented,
         max_caller_ring: PrivilegeLevel::Ring3,
         required_capabilities: CAP_NONE,
-        args: arg_spec(SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
+        args: arg_spec(SyscallArgKind::CStringPtr, SyscallArgKind::Ptr, SyscallArgKind::Len, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
     },
-    SyscallDescriptor {
-        number: 25,
-        name: "reserved25",
-        handler: sys_unimplemented,
-        max_caller_ring: PrivilegeLevel::Ring3,
-        required_capabilities: CAP_NONE,
-        args: arg_spec(SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None, SyscallArgKind::None),
-    },
+    // 26..31 reserved
     SyscallDescriptor {
         number: 26,
         name: "reserved26",
@@ -414,6 +413,16 @@ static USER_STDIN: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
 static ZOMBIE_CHILDREN: Mutex<Vec<ZombieChild>> = Mutex::new(Vec::new());
 static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
 
+/// The table is indexed by syscall number, so entry `i` must describe syscall `i`.
+/// This fails the build if the table and the numbering ever drift apart.
+const _: () = {
+    let mut i = 0;
+    while i < SYSCALL_TABLE.len() {
+        assert!(SYSCALL_TABLE[i].number == i);
+        i += 1;
+    }
+};
+
 fn syscall_descriptor(syscall_number: usize) -> Option<&'static SyscallDescriptor> {
     SYSCALL_TABLE.get(syscall_number)
 }
@@ -474,7 +483,10 @@ pub extern "C" fn syscall_handler(
     arg5: usize,
     arg6: usize,
 ) -> isize {
-    match handle_syscall(syscall_number, SyscallArgs::new(arg1, arg2, arg3, arg4, arg5, arg6)) {
+    let _ = arg6;
+    let result =
+        handle_syscall(syscall_number, SyscallArgs::new(arg1, arg2, arg3, arg4, arg5, arg6));
+    match result {
         Ok(value) => value as isize,
         Err(errno) => -(errno as isize),
     }
@@ -483,6 +495,8 @@ pub extern "C" fn syscall_handler(
 fn sys_exit(args: SyscallArgs) -> SyscallResult {
     let (tid, thread) = current_thread_snapshot()?;
     finalize_thread(tid, thread, args.a1);
+    #[cfg(target_arch = "x86_64")]
+    crate::userspace::switch::switch_after_exit();
     Ok(args.a1)
 }
 
@@ -490,7 +504,11 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
     let (_, thread) = current_thread_snapshot()?;
     let parent_process = process::get_process(thread.process_id).ok_or(Errno::ESRCH)?;
 
-    let new_page_frame = allocate_frame().ok_or(Errno::ENOMEM)?;
+    // No per-process page table: children share the boot identity map, so the
+    // frame here is only an identity token (same as the init process).
+    let new_page_frame = crate::memory::frame_allocator::Frame {
+        start_address: crate::memory::PhysAddr(0),
+    };
     let child_security = parent_process.security.clone();
     let child_fds = parent_process.file_descriptors.inherit();
 
@@ -507,24 +525,86 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
         if let Some(child) = table.get_process_mut(child_pid) {
             child.parent = Some(parent_process.id);
             child.image = parent_process.image.clone();
+            let (stack_bottom, stack_top) = loader::stack_window(child_pid);
+            child.address_space.stack_start = VirtAddr::new(stack_bottom);
+            child.address_space.stack_end = VirtAddr::new(stack_top);
         }
         if let Some(parent) = table.get_process_mut(parent_process.id) {
             parent.children.push(child_pid);
         }
     }
 
-    let child_stack = allocate_frame().ok_or(Errno::ENOMEM)?;
+    // The child resumes at the parent's `syscall` return point with rax = 0,
+    // on its own copy of the parent's stack window.
+    let parent_ctx = crate::syscall::entry::captured_user_context();
+    #[cfg(target_arch = "x86_64")]
+    let child_rsp = fork_stack_window(parent_process.id, child_pid, parent_ctx.rsp)?;
+    #[cfg(not(target_arch = "x86_64"))]
+    let child_rsp = parent_ctx.rsp;
+
     let child_tid = create_thread(
         child_pid,
         thread.priority,
-        VirtAddr::new(thread.context.rip),
-        VirtAddr::new(child_stack.start_address.0),
-        thread.user_stack,
+        VirtAddr::new(parent_ctx.rip),
+        thread.kernel_stack,
+        Some(VirtAddr::new(child_rsp)),
     )
     .ok_or(Errno::ENOMEM)?;
 
+    {
+        let mut threads = THREAD_TABLE.lock();
+        if let Some(child) = threads.get_thread_mut(child_tid) {
+            let mut ctx = parent_ctx;
+            ctx.rax = 0;
+            ctx.rsp = child_rsp;
+            child.context = ctx;
+            child.user_stack = Some(VirtAddr::new(child_rsp));
+        }
+    }
+
     scheduler::add_thread(child_tid);
     Ok(child_pid.0)
+}
+
+/// Give a forked child a private copy of the parent's stack window.
+///
+/// All processes share one address space, so a child that resumed on the
+/// parent's stack would read whatever the parent pushed there after the fork
+/// (the return address of its `call wait`, for instance). Copy the whole window
+/// and return the matching stack pointer inside the child's copy.
+#[cfg(target_arch = "x86_64")]
+fn fork_stack_window(
+    parent: process::ProcessId,
+    child: process::ProcessId,
+    parent_rsp: u64,
+) -> Result<u64, Errno> {
+    let (parent_bottom, parent_top) = loader::stack_window(parent);
+    let (child_bottom, child_top) = loader::stack_window(child);
+    if parent_rsp < parent_bottom || parent_rsp > parent_top {
+        return Err(Errno::EFAULT);
+    }
+    let len = (parent_top - parent_bottom) as usize;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            parent_bottom as *const u8,
+            child_bottom as *mut u8,
+            len,
+        );
+    }
+    loader::mark_user(
+        child_bottom,
+        len,
+        crate::memory::paging::PageFlags::PRESENT
+            | crate::memory::paging::PageFlags::WRITABLE
+            | crate::memory::paging::PageFlags::USER_ACCESSIBLE,
+    )
+    .map_err(|_| Errno::ENOMEM)?;
+
+    let child_rsp = child_bottom + (parent_rsp - parent_bottom);
+    if child_rsp < child_bottom || child_rsp > child_top {
+        return Err(Errno::EFAULT);
+    }
+    Ok(child_rsp)
 }
 
 fn sys_exec(args: SyscallArgs) -> SyscallResult {
@@ -553,11 +633,17 @@ fn sys_exec(args: SyscallArgs) -> SyscallResult {
             .map_err(|_| Errno::EINVAL)?
     };
 
-    let mut threads = THREAD_TABLE.lock();
-    if let Some(current) = threads.get_thread_mut(tid) {
-        current.context = Context::new_user(loaded.entry_point, loaded.stack.user_sp);
-        current.user_stack = Some(loaded.stack.user_sp);
+    {
+        let mut threads = THREAD_TABLE.lock();
+        if let Some(current) = threads.get_thread_mut(tid) {
+            current.context = Context::new_user(loaded.entry_point, loaded.stack.user_sp);
+            current.user_stack = Some(loaded.stack.user_sp);
+        }
     }
+
+    // exec never returns to the old image: jump into the new one.
+    #[cfg(target_arch = "x86_64")]
+    crate::userspace::switch::resume_current();
 
     Ok(0)
 }
@@ -566,18 +652,24 @@ fn sys_wait(args: SyscallArgs) -> SyscallResult {
     let (tid, thread) = current_thread_snapshot()?;
     let status_ptr = args.a2 as *mut i32;
 
-    loop {
-        if let Some(zombie) = take_zombie(thread.process_id, args.a1) {
-            if !status_ptr.is_null() {
-                unsafe {
-                    status_ptr.write(zombie.status as i32);
-                }
+    if let Some(zombie) = take_zombie(thread.process_id, args.a1) {
+        if !status_ptr.is_null() {
+            unsafe {
+                status_ptr.write(zombie.status as i32);
             }
-            return Ok(zombie.child.0);
         }
+        return Ok(zombie.child.0);
+    }
 
-        register_waiter(thread.process_id, tid, args.a1);
-        scheduler::block_current_thread();
+    register_waiter(thread.process_id, tid, args.a1);
+
+    // Block until a child exits; the syscall replays and collects it then.
+    #[cfg(target_arch = "x86_64")]
+    crate::userspace::switch::block_and_switch();
+
+    #[cfg(not(target_arch = "x86_64"))]
+    loop {
+        scheduler::yield_cpu();
     }
 }
 
@@ -690,14 +782,14 @@ fn sys_read(args: SyscallArgs) -> SyscallResult {
     // If buffer is empty, block until we get data from serial
     if stdin.is_empty() {
         drop(stdin);
+        // Cooperative kernel: the reader is the only runnable thread while it
+        // waits for input, so poll the UART directly instead of scheduling.
         loop {
-            // Check serial port
             if let Some(byte) = SERIAL1.lock().try_receive() {
                 USER_STDIN.lock().push_back(byte);
                 break;
             }
-            // Yield CPU while waiting
-            scheduler::yield_cpu();
+            core::hint::spin_loop();
         }
         stdin = USER_STDIN.lock();
     }
@@ -844,7 +936,7 @@ fn read_user_cstring(ptr: usize) -> Result<String, Errno> {
     }
 
     str::from_utf8(&bytes)
-        .map(|s| s.to_string())
+        .map(String::from)
         .map_err(|_| Errno::EINVAL)
 }
 

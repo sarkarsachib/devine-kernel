@@ -88,7 +88,7 @@ const IIR_MODEM_STATUS:   u8 = 0b00000000;
 const IIR_FIFO_TIMEOUT:   u8 = 0b00001100;
 
 /// Default baud rate
-const DEFAULT_BAUD: u32 = 115200;
+pub const DEFAULT_BAUD: u32 = 115200;
 
 /// Maximum supported baud rate
 pub const MAX_BAUD: u32 = 4000000;
@@ -108,8 +108,9 @@ pub struct UartConfig {
     pub fifo_trigger: FifoTrigger,
 }
 
-impl Default for UartConfig {
-    fn default() -> Self {
+impl UartConfig {
+    /// Const-constructible default, usable in `static` initializers.
+    pub const fn new() -> Self {
         Self {
             baud_rate: DEFAULT_BAUD,
             data_bits: 8,
@@ -118,6 +119,12 @@ impl Default for UartConfig {
             flow_control: FlowControl::None,
             fifo_trigger: FifoTrigger::Fifo14,
         }
+    }
+}
+
+impl Default for UartConfig {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -158,7 +165,7 @@ pub enum UartError {
 }
 
 /// UART driver statistics
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UartStats {
     pub bytes_received: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -170,6 +177,19 @@ pub struct UartStats {
 }
 
 impl UartStats {
+    /// Const-constructible zeroed statistics, usable in `static` initializers.
+    pub const fn new() -> Self {
+        Self {
+            bytes_received: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            overruns: AtomicU64::new(0),
+            parity_errors: AtomicU64::new(0),
+            framing_errors: AtomicU64::new(0),
+            break_interrupts: AtomicU64::new(0),
+            recv_fifo_timeouts: AtomicU64::new(0),
+        }
+    }
+
     pub fn bytes_received(&self) -> u64 { self.bytes_received.load(Ordering::Relaxed) }
     pub fn bytes_sent(&self) -> u64 { self.bytes_sent.load(Ordering::Relaxed) }
     pub fn overruns(&self) -> u64 { self.overruns.load(Ordering::Relaxed) }
@@ -194,17 +214,17 @@ impl Uart16550 {
     pub const fn new(port: u16) -> Self {
         Self {
             port,
-            config: UartConfig::default(),
+            config: UartConfig::new(),
             rx_buffer: RingBuffer::new(),
             tx_buffer: RingBuffer::new(),
-            stats: UartStats::default(),
+            stats: UartStats::new(),
             interrupt_enabled: false,
         }
     }
 
     /// Initialize the UART with default configuration
     pub fn init(&mut self) -> Result<(), UartError> {
-        self.configure(UartConfig::default())
+        self.configure(UartConfig::new())
     }
 
     /// Configure the UART with specific settings
@@ -489,19 +509,22 @@ impl Uart16550 {
     }
 
     /// Read from a register
+    #[cfg(target_arch = "x86_64")]
     fn read_reg(&self, offset: u16) -> u8 {
+        let value: u8;
         unsafe {
             core::arch::asm!(
                 "in al, dx",
                 in("dx") self.port + offset,
-                out("al") _,
+                out("al") value,
                 options(nomem, nostack, preserves_flags)
             )
         }
-        0 // Placeholder, actual value comes from asm
+        value
     }
 
     /// Write to a register
+    #[cfg(target_arch = "x86_64")]
     fn write_reg(&self, offset: u16, value: u8) {
         unsafe {
             core::arch::asm!(
@@ -514,6 +537,30 @@ impl Uart16550 {
     }
 }
 
+/// The 16550 is a port-mapped x86 device, so the driver is only built for x86_64.
+#[cfg(target_arch = "aarch64")]
+impl Uart16550 {
+    /// Read from a register (not available: 16550 needs port I/O).
+    fn read_reg(&self, _offset: u16) -> u8 {
+        0
+    }
+
+    /// Write to a register (not available: 16550 needs port I/O).
+    fn write_reg(&self, _offset: u16, _value: u8) {}
+}
+
+/// Element type with a compile-time zero value.
+///
+/// Constraining ring buffer elements this way (instead of `Default`) keeps
+/// `RingBuffer::new` usable in a `const fn`.
+pub trait RingBufferElem: Copy {
+    const ZERO: Self;
+}
+
+impl RingBufferElem for u8 {
+    const ZERO: u8 = 0;
+}
+
 /// Simple lock-free ring buffer for interrupt-driven I/O
 #[derive(Debug)]
 pub struct RingBuffer<T, const N: usize> {
@@ -523,10 +570,14 @@ pub struct RingBuffer<T, const N: usize> {
     count: usize,
 }
 
-impl<T: Copy + Default, const N: usize> RingBuffer<T, N> {
+impl<T: Copy + RingBufferElem, const N: usize> RingBuffer<T, N> {
+    /// Build a zero-initialised buffer.
+    ///
+    /// Uses an associated const rather than `Default::default()` so that the
+    /// buffer can be built in a `const fn` and therefore placed in a `static`.
     pub const fn new() -> Self {
         Self {
-            buffer: [T::default(); N],
+            buffer: [T::ZERO; N],
             head: 0,
             tail: 0,
             count: 0,
@@ -576,6 +627,6 @@ impl<T: Copy + Default, const N: usize> RingBuffer<T, N> {
     }
 }
 
-pub static SERIAL1: Uart16550 = Uart16550::new(0x3F8);
+pub static SERIAL1: spin::Mutex<Uart16550> = spin::Mutex::new(Uart16550::new(0x3F8));
 
 use core::sync::atomic::AtomicU64;

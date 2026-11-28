@@ -225,6 +225,19 @@ pub fn current_thread() -> Option<ThreadId> {
     SCHEDULER.lock().current_thread()
 }
 
+/// Adopt an already-running thread as the scheduler's current thread.
+///
+/// Used by the boot path: the first userspace thread is entered directly by
+/// the kernel, so the run queue has to be told about it.
+pub fn set_current_thread(tid: ThreadId) {
+    let mut scheduler = SCHEDULER.lock();
+    scheduler.run_queue.set_current(Some(tid));
+    if let Some(thread) = THREAD_TABLE.lock().get_thread_mut(tid) {
+        thread.set_state(ThreadState::Running);
+        scheduler.time_slice_remaining = thread.time_slice;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

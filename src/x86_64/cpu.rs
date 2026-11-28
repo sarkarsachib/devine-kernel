@@ -152,24 +152,37 @@ pub const MAX_APS: u32 = 255;
 
 /// Enumerate CPUs via CPUID
 pub fn enumerate_cpus() -> u32 {
-    // Try to determine CPU count via CPUID leaf 0x0B
+    // Extended topology (leaf 0x0B): walk the subleaves and keep the widest
+    // count. Each subleaf describes one topology level (SMT, then core, ...)
+    // and reports its logical processor count in EBX[15:0]; level type 0 in
+    // ECX[15:8] marks the end of the list.
     if has_cpuid_leaf(0x0B) {
-        let result = cpuid(0x0B, 0);
-        // Bits 31:16 contain the number of logical processors
-        if result.ebx > 0 {
-            return result.ebx;
+        let mut count = 0;
+        for subleaf in 0..8 {
+            let result = cpuid(0x0B, subleaf);
+            let level_type = (result.ecx >> 8) & 0xFF;
+            let logical = result.ebx & 0xFFFF;
+            if logical > count {
+                count = logical;
+            }
+            if level_type == 0 {
+                break;
+            }
+        }
+        if count > 0 {
+            return count;
         }
     }
-    
-    // Fallback: try leaf 0x04 for cache info
+
+    // Fallback: leaf 0x04 reports cores-1 in EAX[31:26].
     if has_cpuid_leaf(0x04) {
         let result = cpuid(0x04, 0);
-        // Bits 31:26 contain the number of cores - 1
-        if result.eax > 0 {
-            return ((result.eax >> 26) & 0x3F) + 1;
+        let cores = ((result.eax >> 26) & 0x3F) + 1;
+        if cores > 1 {
+            return cores;
         }
     }
-    
+
     // Default to 1 if we can't determine
     1
 }

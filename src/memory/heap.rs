@@ -1,14 +1,35 @@
+//! Kernel heap: a first-fit free-list allocator over a static `.bss` array.
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
 use spin::Mutex;
 
-const HEAP_START: usize = 0x_4444_4444_0000;
-const HEAP_SIZE: usize = 100 * 1024;
+/// Size of the kernel heap.
+const HEAP_SIZE: usize = 1024 * 1024;
 
-#[repr(C)]
+/// Backing storage for the kernel heap.
+///
+/// The heap has to live in a region the boot page tables actually map, so it
+/// is a `.bss` array inside the kernel image rather than a fixed high address
+/// that would have to be mapped separately.
+#[repr(align(4096))]
+struct HeapStorage([u8; HEAP_SIZE]);
+
+static mut HEAP: HeapStorage = HeapStorage([0; HEAP_SIZE]);
+
+/// Header stored at the start of every free region.
+#[repr(C, align(16))]
 struct FreeBlock {
     size: usize,
     next: Option<NonNull<FreeBlock>>,
+}
+
+/// Every allocation is rounded up to this granularity, so a freed region can
+/// always hold a `FreeBlock` header and block starts stay 16-byte aligned.
+const BLOCK_ALIGN: usize = 16;
+
+fn round_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
 }
 
 pub struct LinkedListAllocator {
@@ -25,43 +46,46 @@ impl LinkedListAllocator {
 
     pub unsafe fn init(&mut self, heap_start: usize, heap_size: usize) {
         let block = heap_start as *mut FreeBlock;
-        (*block).size = heap_size;
+        (*block).size = heap_size & !(BLOCK_ALIGN - 1);
         (*block).next = None;
         self.head = NonNull::new(block);
     }
 
     fn alloc_from_region(&mut self, layout: Layout) -> Option<NonNull<u8>> {
-        let mut current = self.head?;
+        // Keep the returned pointer aligned for the caller and for the header
+        // that `dealloc` will write back into the same place.
+        let align = layout.align().max(BLOCK_ALIGN);
+        let size = round_up(layout.size().max(1), BLOCK_ALIGN);
+
         let mut prev: Option<NonNull<FreeBlock>> = None;
+        let mut current = self.head?;
 
         loop {
             let block = unsafe { current.as_ref() };
-            let align = layout.align();
-            let size = layout.size();
-
             let block_start = current.as_ptr() as usize;
-            let aligned_start = (block_start + align - 1) & !(align - 1);
+            let aligned_start = round_up(block_start, align);
             let padding = aligned_start - block_start;
 
-            if block.size >= size + padding {
-                let new_size = block.size - size - padding;
-                
-                if new_size > core::mem::size_of::<FreeBlock>() {
-                    let next_block_addr = aligned_start + size;
-                    let next_block = unsafe { &mut *(next_block_addr as *mut FreeBlock) };
-                    next_block.size = new_size;
-                    next_block.next = block.next;
+            if block.size >= padding + size {
+                let remainder_start = aligned_start + size;
+                let remainder_size = block.size - padding - size;
+                let tail = block.next;
 
-                    if let Some(mut prev_block) = prev {
-                        unsafe { prev_block.as_mut().next = NonNull::new(next_block); }
-                    } else {
-                        self.head = NonNull::new(next_block);
+                if remainder_size >= core::mem::size_of::<FreeBlock>() {
+                    let remainder = remainder_start as *mut FreeBlock;
+                    unsafe {
+                        (*remainder).size = remainder_size;
+                        (*remainder).next = tail;
+                    }
+                    let remainder_ptr = NonNull::new(remainder);
+                    match prev {
+                        Some(mut prev_block) => unsafe { prev_block.as_mut().next = remainder_ptr },
+                        None => self.head = remainder_ptr,
                     }
                 } else {
-                    if let Some(mut prev_block) = prev {
-                        unsafe { prev_block.as_mut().next = block.next; }
-                    } else {
-                        self.head = block.next;
+                    match prev {
+                        Some(mut prev_block) => unsafe { prev_block.as_mut().next = tail },
+                        None => self.head = tail,
                     }
                 }
 
@@ -74,52 +98,56 @@ impl LinkedListAllocator {
     }
 
     unsafe fn dealloc_to_region(&mut self, ptr: *mut u8, layout: Layout) {
+        let size = round_up(layout.size().max(1), BLOCK_ALIGN);
         let block = ptr as *mut FreeBlock;
-        (*block).size = layout.size();
+        (*block).size = size;
 
-        if let Some(head) = self.head {
-            if block < head.as_ptr() {
+        // Insert into the address-ordered free list.
+        match self.head {
+            None => {
+                (*block).next = None;
+                self.head = NonNull::new(block);
+            }
+            Some(head) if block < head.as_ptr() => {
                 (*block).next = Some(head);
                 self.head = NonNull::new(block);
-            } else {
+            }
+            Some(head) => {
                 let mut current = head;
                 loop {
-                    let current_block = current.as_mut();
-                    if let Some(next) = current_block.next {
-                        if block < next.as_ptr() {
+                    match current.as_ref().next {
+                        Some(next) if block < next.as_ptr() => {
                             (*block).next = Some(next);
-                            current_block.next = NonNull::new(block);
+                            current.as_mut().next = NonNull::new(block);
                             break;
                         }
-                        current = next;
-                    } else {
-                        (*block).next = None;
-                        current_block.next = NonNull::new(block);
-                        break;
+                        Some(next) => current = next,
+                        None => {
+                            (*block).next = None;
+                            current.as_mut().next = NonNull::new(block);
+                            break;
+                        }
                     }
                 }
             }
-        } else {
-            (*block).next = None;
-            self.head = NonNull::new(block);
         }
 
         self.merge_adjacent_blocks();
     }
 
     fn merge_adjacent_blocks(&mut self) {
-        if let Some(mut current) = self.head {
-            unsafe {
-                while let Some(next) = current.as_ref().next {
-                    let current_end = current.as_ptr() as usize + current.as_ref().size;
-                    let next_start = next.as_ptr() as usize;
-
-                    if current_end == next_start {
-                        current.as_mut().size += next.as_ref().size;
-                        current.as_mut().next = next.as_ref().next;
-                    } else {
-                        current = next;
-                    }
+        let mut current = match self.head {
+            Some(head) => head,
+            None => return,
+        };
+        unsafe {
+            while let Some(next) = current.as_ref().next {
+                let current_end = current.as_ptr() as usize + current.as_ref().size;
+                if current_end == next.as_ptr() as usize {
+                    current.as_mut().size += next.as_ref().size;
+                    current.as_mut().next = next.as_ref().next;
+                } else {
+                    current = next;
                 }
             }
         }
@@ -161,7 +189,8 @@ static ALLOCATOR: LockedHeap = LockedHeap::new();
 
 pub fn init_heap() {
     unsafe {
-        ALLOCATOR.init(HEAP_START, HEAP_SIZE);
+        let start = core::ptr::addr_of_mut!(HEAP.0) as usize;
+        ALLOCATOR.init(start, HEAP_SIZE);
     }
 }
 

@@ -117,7 +117,7 @@ impl InterruptGuard {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             let flags: u64;
-            core::arch::asm!("pushfq; popq {}", out(reg) flags, options(nomem, nostack));
+            core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, nostack));
             (flags & 0x200) != 0
         }
         #[cfg(target_arch = "aarch64")]

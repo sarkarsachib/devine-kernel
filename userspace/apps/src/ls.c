@@ -2,6 +2,7 @@
 #include "../../libc/include/stdlib.h"
 #include "../../libc/include/stdio.h"
 #include "../../libc/include/term.h"
+#include "../../libc/include/sys/stat.h"
 #include <stdarg.h>
 
 #define LS_MAX_LINE_LENGTH 4096

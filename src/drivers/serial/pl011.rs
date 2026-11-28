@@ -4,7 +4,7 @@
 //! supporting hardware flow control, DMA, and all standard PL011 features.
 
 use core::sync::atomic::Ordering;
-use super::uart16550::{UartConfig, Parity, FlowControl, UartError, RingBuffer, UartStats, MAX_BAUD};
+use super::uart16550::{Parity, FlowControl, UartError, RingBuffer, UartStats, MAX_BAUD};
 
 /// PL011 register offsets (32-bit aligned)
 const REG_DR:        usize = 0x00;  // Data Register
@@ -12,9 +12,8 @@ const REG_FR:        usize = 0x18;  // Flag Register
 const REG_IBRD:      usize = 0x24;  // Integer Baud Rate Divisor
 const REG_FBRD:      usize = 0x28;  // Fractional Baud Rate Divisor
 const REG_LCRH:      usize = 0x2C;  // Line Control Register (high)
-const REG_LCRM:      usize = 0x30;  // Line Control Register (mid) - not used
-const REG_LCRL:      usize = 0x34;  // Line Control Register (low) - not used
 const REG_CR:        usize = 0x30;  // Control Register
+const REG_IFLS:      usize = 0x34;  // Interrupt FIFO Level Select
 const REG_IMSC:      usize = 0x38;  // Interrupt Mask Set/Clear
 const REG_ICR:       usize = 0x44;  // Interrupt Clear Register
 const REG_DMACR:     usize = 0x48;  // DMA Control Register
@@ -88,8 +87,6 @@ const FIFO_SIZE: usize = 16;
 const RX_BUFFER_SIZE: usize = 4096;
 const TX_BUFFER_SIZE: usize = 4096;
 
-use super::uart16550::{MAX_BAUD};
-
 /// PL011-specific configuration
 #[derive(Debug, Clone, Copy)]
 pub struct Pl011Config {
@@ -102,8 +99,9 @@ pub struct Pl011Config {
     pub enable_break: bool,
 }
 
-impl Default for Pl011Config {
-    fn default() -> Self {
+impl Pl011Config {
+    /// Const-constructible default, usable in `static` initializers.
+    pub const fn new() -> Self {
         Self {
             baud_rate: DEFAULT_BAUD,
             data_bits: 8,
@@ -113,6 +111,12 @@ impl Default for Pl011Config {
             enable_fifo: true,
             enable_break: false,
         }
+    }
+}
+
+impl Default for Pl011Config {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -131,17 +135,17 @@ impl Pl011Uart {
     pub const fn new(base: usize) -> Self {
         Self {
             base,
-            config: Pl011Config::default(),
+            config: Pl011Config::new(),
             rx_buffer: RingBuffer::new(),
             tx_buffer: RingBuffer::new(),
-            stats: UartStats::default(),
+            stats: UartStats::new(),
             interrupt_enabled: false,
         }
     }
 
     /// Initialize the UART with default configuration
     pub fn init(&mut self) -> Result<(), UartError> {
-        self.configure(Pl011Config::default())
+        self.configure(Pl011Config::new())
     }
 
     /// Configure the UART with specific settings
@@ -160,17 +164,19 @@ impl Pl011Uart {
         self.config = config;
 
         // Disable UART during configuration
-        self.clear_bits(REG_CR as u32, CR_UARTEN);
+        self.clear_bits(REG_CR, CR_UARTEN);
 
         // Calculate baud rate divisor
         // IBRD = floor(system_clock / (16 * baud_rate))
-        // FBRD = round((64 * frac) / 16) where frac = (system_clock % (16 * baud_rate)) / baud_rate
-        let baud_divisor = (SYSTEM_CLOCK as u64) / (16 * config.baud_rate as u64) as u32;
-        let remainder = (SYSTEM_CLOCK as u64) % (16 * config.baud_rate as u64);
-        let frac = (remainder * 64 + 8) / (16 * config.baud_rate as u64);  // Round to nearest
+        // FBRD = round(64 * fractional part), i.e. round(64 * remainder / (16 * baud_rate))
+        let divisor16 = 16 * config.baud_rate as u64;
+        let clock = SYSTEM_CLOCK as u64;
+        let baud_divisor = (clock / divisor16) as u32;
+        let remainder = clock % divisor16;
+        let frac = ((remainder * 64 + divisor16 / 2) / divisor16) as u32;  // Round to nearest
 
         self.write_reg(REG_IBRD, baud_divisor);
-        self.write_reg(REG_FBRD, frac as u32);
+        self.write_reg(REG_FBRD, frac);
 
         // Configure line control
         let mut lcrh: u32 = 0;
@@ -233,7 +239,7 @@ impl Pl011Uart {
         self.tx_buffer.clear();
 
         // Enable UART
-        self.set_bits(REG_CR as u32, CR_UARTEN);
+        self.set_bits(REG_CR, CR_UARTEN);
 
         Ok(())
     }
@@ -244,13 +250,13 @@ impl Pl011Uart {
         if self.config.flow_control == FlowControl::RtsCts {
             imsc |= IMSC_CTSMIM;
         }
-        self.set_bits(REG_IMSC as u32, imsc);
+        self.set_bits(REG_IMSC, imsc);
         self.interrupt_enabled = true;
     }
 
     /// Disable interrupts
     pub fn disable_interrupts(&mut self) {
-        self.clear_bits(REG_IMSC as u32, 0x3FF);
+        self.clear_bits(REG_IMSC, 0x3FF);
         self.interrupt_enabled = false;
     }
 
@@ -415,13 +421,13 @@ impl Pl011Uart {
 
         // If buffer empty, disable TX interrupts to prevent unnecessary IRQs
         if self.tx_buffer.is_empty() && self.interrupt_enabled {
-            self.clear_bits(REG_IMSC as u32, IMSC_TXIM);
+            self.clear_bits(REG_IMSC, IMSC_TXIM);
         }
     }
 
     /// Process error interrupt - should be called from IRQ handler
     pub fn handle_error_interrupt(&mut self) {
-        let fr = self.read_reg(REG_FR);
+        let _fr = self.read_reg(REG_FR);
         let icr = self.read_reg(REG_ICR);
 
         // Check for errors in interrupt clear register
@@ -479,22 +485,22 @@ impl Pl011Uart {
 
     /// Set break condition
     pub fn set_break(&mut self) {
-        self.set_bits(REG_LCRH as u32, LCRH_BRK);
+        self.set_bits(REG_LCRH, LCRH_BRK);
     }
 
     /// Clear break condition
     pub fn clear_break(&mut self) {
-        self.clear_bits(REG_LCRH as u32, LCRH_BRK);
+        self.clear_bits(REG_LCRH, LCRH_BRK);
     }
 
     /// Set RTS signal
     pub fn set_rts(&mut self) {
-        self.set_bits(REG_CR as u32, CR_RTS);
+        self.set_bits(REG_CR, CR_RTS);
     }
 
     /// Clear RTS signal
     pub fn clear_rts(&mut self) {
-        self.clear_bits(REG_CR as u32, CR_RTS);
+        self.clear_bits(REG_CR, CR_RTS);
     }
 
     /// Enable DMA

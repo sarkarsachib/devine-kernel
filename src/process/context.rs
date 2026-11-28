@@ -69,10 +69,10 @@ impl Context {
             rcx: 0,
             rax: 0,
             rip: entry_point.0,
-            cs: 0x1B,
-            rflags: 0x202,
+            cs: 0x23,
+            rflags: 0x002,
             rsp: stack_pointer.0,
-            ss: 0x23,
+            ss: 0x1B,
         }
     }
 
@@ -95,7 +95,7 @@ impl Context {
             rax: 0,
             rip: entry_point.0,
             cs: 0x08,
-            rflags: 0x202,
+            rflags: 0x002,
             rsp: stack_pointer.0,
             ss: 0x10,
         }
