@@ -235,6 +235,20 @@ assert_line "mmapcheck: partial munmap trims the front page: ok" "partial munmap
 assert_line "mmapcheck: double munmap (EINVAL): ok" "a double munmap being refused"
 assert_line "mmapcheck: all mmap edges behaved" "every mmap edge case passing"
 
+# Ring 3 fault containment: each child faults (page fault, write fault on a
+# read-only mapping, NX execute fault, invalid opcode) and must die alone while
+# the parent and the shell keep running. A kernel without these handlers would
+# have triple-faulted on the first one, so reaching the summary line proves the
+# machine survived all four.
+send_line "faultcheck"
+assert_line "faultcheck: store to an unmapped address: ok" "a ring 3 page fault killing only its process"
+assert_line "faultcheck: store into a read-only mapping: ok" "a ring 3 write fault on a PROT_READ page"
+assert_line "faultcheck: call into a non-executable page: ok" "a ring 3 NX execute fault"
+assert_line "faultcheck: privileged instruction: ok" "a ring 3 general protection fault"
+assert_line "faultcheck: divide by zero: ok" "a ring 3 divide error"
+assert_line "faultcheck: invalid opcode: ok" "a ring 3 invalid opcode"
+assert_line "faultcheck: all ring 3 faults contained" "every ring 3 fault being contained"
+
 # Every external command forks and execs, and its syscalls must not leave a
 # copy of the process behind: a per-command leak of the loaded image exhausted
 # the 1 MiB kernel heap after about eight commands. Nothing earlier in this

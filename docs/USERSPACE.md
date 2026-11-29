@@ -74,6 +74,47 @@ fds, so `fprintf(stderr, ...)` reaches the console on fd 2.
 * The filesystem is a fixed, read-only seed tree created on first use. There is no write path, so `cat` cannot create files and shell redirection to a file is rejected with `redirection to files unsupported`.
 * Tests can drive the shell by calling `syscall::feed_stdin` and inspect user output through `syscall::take_stdout`.
 
+## Fault containment
+
+A fault taken in ring 3 kills only the process that caused it. The IDT has
+gates for `#DE` (0), `#UD` (6), `#GP` (13) and `#PF` (14), installed in
+`src/arch/interrupts.rs`. Without them the CPU finds a not-present entry and a
+single userspace bug triple-faults the machine.
+
+The stubs push the vector number, plus a zero placeholder for the exceptions
+that supply no error code, so all four arrive at `exception_dispatch` with one
+frame layout. The dispatcher branches on `CS.RPL`:
+
+* **ring 0** — a kernel bug, so the kernel panics with the vector, `RIP`, the
+error code and, for `#PF`, `CR2`;
+* **ring 3** — the faulting thread is finalized exactly as if it had called
+`exit`, which releases its anonymous mappings, and the CPU switches to the next
+thread. The parent's `waitpid` returns the child's PID with a signal-style
+status.
+
+A fault death encodes the signal in the low seven bits of the `wait` status
+word: SIGFPE (8) for `#DE`, SIGILL (4) for `#UD`, SIGSEGV (11) for `#GP` and
+`#PF`. Those are exactly the bits `WIFSIGNALED`/`WTERMSIG` in
+`userspace/libc/src/libc.c` read.
+
+Normal exits are not packed the same way: `sys_exit` stores the caller's code
+raw. So `status & 0x7f == 0` only holds when that code has zero low seven bits
+(0, 128, …). `exit(1)` therefore looks like a signal-1 death to the low-byte
+macros, and libc's `wait_status_exit_code` (`status >> 8 & 0xff`) always returns
+0. The shell reads the whole word (`st == 0`, `st != 0`), so its success tests
+work; what does not work is telling a nonzero exit code apart from a signal
+whose number happens to match. Fixing that means the usual `code << 8` packing
+in `sys_exit`, which is exit-status ABI work, not fault containment.
+
+`/usr/bin/faultcheck` is the probe. It forks one child per case — a store above
+the 4 GiB identity map, a store into a `PROT_READ` mapping, a jump into a
+non-executable page, `cli` at CPL 3, a divide by zero and `ud2` — and asserts
+that each `waitpid` reports the expected signal. A case whose access is wrongly
+permitted exits 0 and fails its line, so the probe cannot pass vacuously.
+`tests/qemu_syscall_smoke.sh` runs it and asserts one line per case plus the
+summary. The mechanism is x86_64-only: `mark_user` and the exception gates are
+x86_64 code with no arm64 equivalent yet.
+
 ## Rebuilding for other architectures
 
 The build script accepts `x86_64` and `arm64`. Building the AArch64 binaries requires an `aarch64-linux-gnu-*` toolchain to be installed. When the toolchain is not available the script can still be invoked for `x86_64`; prebuilt ARM64 binaries that match the ELF loader expectations ship with the repository.
@@ -90,6 +131,8 @@ Under QEMU (x86_64) the following was exercised end to end from the shell:
 | `cat /etc/hostname` | `devine` |
 | `cat /nope` | `cat: /nope: No such file or directory` |
 | `ls /nope` | `ls: cannot access '/nope'` |
+| `mmapcheck` | `mmapcheck: all mmap edges behaved` |
+| `faultcheck` | `faultcheck: all ring 3 faults contained` |
 
 The kernel builds for both `x86_64` and `arm64`. Only the x86_64 image was
 booted; the arm64 build was not run because no arm64 QEMU is available here.

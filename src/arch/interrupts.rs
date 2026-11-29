@@ -94,6 +94,13 @@ pub static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 pub fn init_idt() {
     unsafe {
         IDT[32].set_handler(timer_interrupt_wrapper as usize as u64);
+        // The exceptions a buggy ring-3 program is most likely to hit.
+        // Without these gates the CPU finds a not-present entry and a single
+        // userspace fault triple-faults the machine.
+        IDT[0].set_handler(exception_de_wrapper as usize as u64);
+        IDT[6].set_handler(exception_ud_wrapper as usize as u64);
+        IDT[13].set_handler(exception_gp_wrapper as usize as u64);
+        IDT[14].set_handler(exception_pf_wrapper as usize as u64);
         
         let idt_descriptor = IdtDescriptor {
             limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
@@ -153,4 +160,188 @@ timer_interrupt_wrapper:
 
 extern "C" {
     fn timer_interrupt_wrapper();
+    fn exception_de_wrapper();
+    fn exception_ud_wrapper();
+    fn exception_gp_wrapper();
+    fn exception_pf_wrapper();
+}
+
+/// Assembly trampolines for `#DE` (0), `#UD` (6), `#GP` (13) and `#PF` (14).
+///
+/// The CPU pushes an error code only for `#GP` and `#PF`, so each other stub
+/// pushes a zero placeholder first: every exception then reaches
+/// `exception_dispatch` with the same frame layout.
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .intel_syntax noprefix
+
+    .global exception_de_wrapper
+    .type exception_de_wrapper, @function
+    .align 16
+exception_de_wrapper:
+    // #DE supplies no error code; its vector number is 0 as well, so both the
+    // error-code placeholder and the vector are zero.
+    xor eax, eax
+    push rax
+    push rax
+    jmp exception_common
+    .size exception_de_wrapper, . - exception_de_wrapper
+
+    .global exception_ud_wrapper
+    .type exception_ud_wrapper, @function
+    .align 16
+exception_ud_wrapper:
+    // #UD supplies no error code: push a zero so the frame stays uniform.
+    xor eax, eax
+    push rax
+    mov eax, 6
+    push rax
+    jmp exception_common
+    .size exception_ud_wrapper, . - exception_ud_wrapper
+
+    .global exception_gp_wrapper
+    .type exception_gp_wrapper, @function
+    .align 16
+exception_gp_wrapper:
+    // The error code is already on the stack; the vector goes on top of it.
+    mov eax, 13
+    push rax
+    jmp exception_common
+    .size exception_gp_wrapper, . - exception_gp_wrapper
+
+    .global exception_pf_wrapper
+    .type exception_pf_wrapper, @function
+    .align 16
+exception_pf_wrapper:
+    mov eax, 14
+    push rax
+    jmp exception_common
+    .size exception_pf_wrapper, . - exception_pf_wrapper
+
+// Stack on entry: [vector] [error] [rip] [cs] [rflags] [rsp] [ss].
+// `exception_dispatch` never returns: a ring-3 fault finalizes its thread and
+// switches to the next one, while a ring-0 fault panics the kernel.
+exception_common:
+    mov rdi, rsp
+    mov rbp, rsp
+    and rsp, -16
+    call exception_dispatch
+    ud2
+"#
+);
+
+/// The frame the stubs above hand to [`exception_dispatch`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ExceptionFrame {
+    pub vector: u64,
+    pub error_code: u64,
+    pub instruction_pointer: u64,
+    pub code_segment: u64,
+    pub cpu_flags: u64,
+    pub stack_pointer: u64,
+    pub stack_segment: u64,
+}
+
+/// Wait status reported to the parent of a thread killed by an exception.
+///
+/// The low seven bits carry the signal number, the shape the libc `W*` macros
+/// expect: `#UD` is SIGILL, `#GP` and `#PF` are SIGSEGV.
+fn fault_signal(vector: u64) -> usize {
+    match vector {
+        0 => 8,  // SIGFPE
+        6 => 4,  // SIGILL
+        _ => 11, // SIGSEGV
+    }
+}
+
+fn fault_name(vector: u64) -> &'static str {
+    match vector {
+        0 => "divide error",
+        6 => "invalid opcode",
+        13 => "general protection fault",
+        14 => "page fault",
+        _ => "exception",
+    }
+}
+
+fn read_cr2() -> u64 {
+    let value: u64;
+    // SAFETY: reading CR2 has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) value, options(nostack, nomem, preserves_flags));
+    }
+    value
+}
+
+/// Decide what an exception means: a kernel bug, or one bad userspace process.
+///
+/// A fault taken in ring 0 is a kernel bug, so it still panics loudly. A fault
+/// taken in ring 3 kills only the faulting thread: it is finalized exactly as
+/// if it had called `exit`, which releases its mappings and wakes its parent
+/// with a signal-style status, and then the CPU goes to the next thread.
+#[no_mangle]
+pub extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> ! {
+    use core::fmt::Write;
+
+    let vector = frame.vector;
+
+    if frame.code_segment & 3 != 3 {
+        match vector {
+            14 => panic!(
+                "kernel page fault at {:#x} (error {:#x}, cr2 {:#x})",
+                frame.instruction_pointer,
+                frame.error_code,
+                read_cr2()
+            ),
+            _ => panic!(
+                "kernel {} at {:#x} (error {:#x})",
+                fault_name(vector),
+                frame.instruction_pointer,
+                frame.error_code
+            ),
+        }
+    }
+
+    let tid = scheduler::current_thread()
+        .unwrap_or_else(|| panic!("{} from ring 3 with no current thread", fault_name(vector)));
+    let thread = crate::process::thread::get_thread(tid)
+        .unwrap_or_else(|| panic!("{} from a thread missing from the table", fault_name(vector)));
+
+    struct Log;
+    impl core::fmt::Write for Log {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            crate::drivers::serial::CONSOLE
+                .lock()
+                .send_buffer(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let mut log = Log;
+    if vector == 14 {
+        let _ = writeln!(
+            log,
+            "kernel: killing pid {} (tid {}): page fault at {:#x} (error {:#x}, cr2 {:#x})",
+            thread.process_id.0,
+            tid.0,
+            frame.instruction_pointer,
+            frame.error_code,
+            read_cr2()
+        );
+    } else {
+        let _ = writeln!(
+            log,
+            "kernel: killing pid {} (tid {}): {} at {:#x} (error {:#x})",
+            thread.process_id.0,
+            tid.0,
+            fault_name(vector),
+            frame.instruction_pointer,
+            frame.error_code
+        );
+    }
+
+    crate::syscall::finalize_thread(tid, thread, fault_signal(vector));
+    crate::userspace::switch::switch_after_exit()
 }

@@ -23,6 +23,7 @@ mod images {
     pub static STRESS: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/stress.elf");
     pub static PTRCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/ptrcheck.elf");
     pub static MMAPCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/mmapcheck.elf");
+    pub static FAULTCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/faultcheck.elf");
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -60,6 +61,15 @@ pub fn lookup(path: &str, _arch: TargetArch) -> Option<&'static [u8]> {
             None
         } else {
             Some(images::MMAPCHECK)
+        };
+    }
+    // Same reason: the fault-containment probe only exists for x86_64.
+    #[cfg(target_arch = "x86_64")]
+    if path == "/usr/bin/faultcheck" {
+        return if images::FAULTCHECK.is_empty() {
+            None
+        } else {
+            Some(images::FAULTCHECK)
         };
     }
 

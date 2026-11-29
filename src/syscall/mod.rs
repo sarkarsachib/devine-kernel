@@ -1501,7 +1501,7 @@ fn record_child_exit(parent: Option<ProcessId>, child: ProcessId, status: usize)
     }
 }
 
-fn finalize_thread(tid: ThreadId, thread: thread::Thread, exit_code: usize) {
+pub(crate) fn finalize_thread(tid: ThreadId, thread: thread::Thread, exit_code: usize) {
     thread::set_thread_state(tid, ThreadState::Terminated);
     scheduler::remove_thread(tid);
     THREAD_TABLE.lock().remove_thread(tid);
