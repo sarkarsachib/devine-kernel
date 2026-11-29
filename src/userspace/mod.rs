@@ -22,6 +22,7 @@ mod images {
     pub static LS: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/ls.elf");
     pub static STRESS: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/stress.elf");
     pub static PTRCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/ptrcheck.elf");
+    pub static MMAPCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/mmapcheck.elf");
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -50,6 +51,15 @@ pub fn lookup(path: &str, _arch: TargetArch) -> Option<&'static [u8]> {
             None
         } else {
             Some(images::PTRCHECK)
+        };
+    }
+    // Same reason: the mmap probe only exists for x86_64.
+    #[cfg(target_arch = "x86_64")]
+    if path == "/usr/bin/mmapcheck" {
+        return if images::MMAPCHECK.is_empty() {
+            None
+        } else {
+            Some(images::MMAPCHECK)
         };
     }
 

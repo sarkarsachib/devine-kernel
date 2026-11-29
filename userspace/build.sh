@@ -40,6 +40,7 @@ cp "$PREBUILT_DIR"/cat.elf "$ROOTFS_DIR"/bin/cat
 cp "$PREBUILT_DIR"/ls.elf "$ROOTFS_DIR"/bin/ls
 cp "$PREBUILT_DIR"/stress.elf "$ROOTFS_DIR"/usr/bin/stress
 cp "$PREBUILT_DIR"/ptrcheck.elf "$ROOTFS_DIR"/usr/bin/ptrcheck
+cp "$PREBUILT_DIR"/mmapcheck.elf "$ROOTFS_DIR"/usr/bin/mmapcheck
 
 IMAGE_DIR="$ROOT_DIR/build/$ARCH"
 mkdir -p "$IMAGE_DIR"

@@ -129,6 +129,27 @@ void free(void *ptr) {
     (void)ptr;
 }
 
+// Anonymous mappings. The kernel only supports MAP_ANONYMOUS with a zero
+// offset, refuses a PROT_NONE mapping (it always grants read/write access it
+// was asked for, never silently less) and reports errors as -errno.
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset) {
+    long ret = __syscall6(SYS_MMAP, (long)addr, (long)length, prot, flags, fd, offset);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return (void *)-1;
+    }
+    return (void *)ret;
+}
+
+int munmap(void *addr, size_t length) {
+    long ret = __syscall6(SYS_MUNMAP, (long)addr, (long)length, 0, 0, 0, 0);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
+    return 0;
+}
+
 void *calloc(size_t nmemb, size_t size) {
     size_t total = nmemb * size;
     void *ptr = malloc(total);

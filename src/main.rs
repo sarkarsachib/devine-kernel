@@ -66,6 +66,150 @@ unsafe fn usable_memory_bytes(info: *const u8) -> Option<u64> {
         .or_else(|| multiboot1_memory_bytes(info))
 }
 
+/// Highest number of usable ranges the frame allocator accepts.
+#[cfg(target_arch = "x86_64")]
+const MAX_USABLE_REGIONS: usize = 32;
+
+/// Append the page-aligned part of `[addr, addr + size)` to `out`.
+///
+/// The bitmap only covers whole 4 KiB frames, so a partial frame at either end
+/// is dropped; nothing above 4 GiB is usable because the boot identity map
+/// stops there.
+#[cfg(target_arch = "x86_64")]
+fn push_usable_region(
+    out: &mut [kernel::memory::MemoryRegion],
+    count: usize,
+    addr: u64,
+    size: u64,
+) -> usize {
+    const PAGE: u64 = 4096;
+    let start = addr.saturating_add(PAGE - 1) & !(PAGE - 1);
+    let end = addr.saturating_add(size) & !(PAGE - 1);
+    if end <= start || count >= out.len() || end > 0x1_0000_0000 {
+        return count;
+    }
+    out[count] = kernel::memory::MemoryRegion::new(
+        kernel::memory::PhysAddr::new(start),
+        (end - start) as usize,
+    );
+    count + 1
+}
+
+/// Collect the usable physical ranges from whichever boot information block
+/// the loader supplied (PVH, Multiboot 2 or Multiboot 1).
+#[cfg(target_arch = "x86_64")]
+unsafe fn collect_usable_regions(
+    info: *const u8,
+    out: &mut [kernel::memory::MemoryRegion],
+) -> usize {
+    const PVH_MAGIC: u32 = 0x336e_c578;
+    const MB2_BOOTLOADER_MAGIC: u32 = 0x36d7_628d;
+
+    if info.is_null() {
+        return 0;
+    }
+
+    // PVH `hvm_start_info`.
+    if info.align_offset(4) == 0 && core::ptr::read_unaligned(info as *const u32) == PVH_MAGIC {
+        let memmap_paddr = core::ptr::read_unaligned(info.add(40) as *const u64) as usize;
+        let entries = core::ptr::read_unaligned(info.add(48) as *const u32) as usize;
+        if memmap_paddr == 0 || entries == 0 || entries > 4096 {
+            return 0;
+        }
+        let mut count = 0;
+        for i in 0..entries {
+            // Entry: addr u64, size u64, type u32, reserved u32.
+            let entry = (memmap_paddr + i * 24) as *const u8;
+            let addr = core::ptr::read_unaligned(entry as *const u64);
+            let size = core::ptr::read_unaligned(entry.add(8) as *const u64);
+            let kind = core::ptr::read_unaligned(entry.add(16) as *const u32);
+            if kind == 1 {
+                count = push_usable_region(out, count, addr, size);
+            }
+        }
+        return count;
+    }
+
+    // Multiboot 2.
+    if info.align_offset(8) == 0
+        && core::ptr::read_unaligned(info.add(4) as *const u32) == MB2_BOOTLOADER_MAGIC
+    {
+        let total_size = core::ptr::read_unaligned(info as *const u32) as usize;
+        if total_size < 16 || total_size > 64 * 1024 * 1024 {
+            return 0;
+        }
+        let mut count = 0;
+        let mut offset = 8usize;
+        while offset + 8 <= total_size {
+            let tag = info.add(offset);
+            let tag_type = core::ptr::read_unaligned(tag as *const u32);
+            let tag_size = core::ptr::read_unaligned(tag.add(4) as *const u32) as usize;
+            if tag_type == 0 || tag_size < 8 {
+                break;
+            }
+            if tag_type == 6 && tag_size >= 16 {
+                let entry_size = core::ptr::read_unaligned(tag.add(8) as *const u32) as usize;
+                let entry_count = core::ptr::read_unaligned(tag.add(12) as *const u32) as usize;
+                if entry_size >= 24 {
+                    let mut entry = tag.add(16);
+                    for _ in 0..entry_count {
+                        if entry.add(entry_size) > tag.add(tag_size) {
+                            break;
+                        }
+                        let addr = core::ptr::read_unaligned(entry as *const u64);
+                        let len = core::ptr::read_unaligned(entry.add(8) as *const u64);
+                        let kind = core::ptr::read_unaligned(entry.add(16) as *const u32);
+                        if kind == 1 {
+                            count = push_usable_region(out, count, addr, len);
+                        }
+                        entry = entry.add(entry_size);
+                    }
+                }
+            }
+            // Tags are padded to an 8-byte boundary.
+            offset += (tag_size + 7) & !7;
+        }
+        return count;
+    }
+
+    // Multiboot 1.
+    let flags = core::ptr::read_unaligned(info as *const u32);
+    if flags == 0 || flags & !0x1ff != 0 {
+        return 0;
+    }
+    if flags & (1 << 6) != 0 {
+        let mmap_length = core::ptr::read_unaligned(info.add(44) as *const u32) as usize;
+        let mmap_addr = core::ptr::read_unaligned(info.add(48) as *const u32) as usize;
+        if mmap_length == 0 || mmap_addr == 0 || mmap_length > 1024 * 1024 {
+            return 0;
+        }
+        let mut count = 0;
+        let mut offset = 0usize;
+        while offset + 4 <= mmap_length {
+            let entry = mmap_addr as *const u8;
+            let entry_size = core::ptr::read_unaligned(entry.add(offset) as *const u32) as usize;
+            if entry_size < 20 || offset + 4 + entry_size > mmap_length {
+                break;
+            }
+            // Entry layout: size u32, base u64, length u64, type u32.
+            let base = core::ptr::read_unaligned(entry.add(offset + 4) as *const u64);
+            let length = core::ptr::read_unaligned(entry.add(offset + 12) as *const u64);
+            let kind = core::ptr::read_unaligned(entry.add(offset + 20) as *const u32);
+            if kind == 1 {
+                count = push_usable_region(out, count, base, length);
+            }
+            offset += 4 + entry_size;
+        }
+        return count;
+    }
+    if flags & 1 != 0 {
+        // `mem_upper` counts KiB above the 1 MiB mark.
+        let mem_upper = core::ptr::read_unaligned(info.add(8) as *const u32) as u64;
+        return push_usable_region(out, 0, 0x10_0000, mem_upper * 1024);
+    }
+    0
+}
+
 /// Parse the memory map out of a PVH `hvm_start_info` structure.
 ///
 /// PVH is how QEMU boots a 64-bit ELF kernel through `-kernel`.
@@ -263,6 +407,26 @@ pub extern "C" fn kmain(boot_info: *const u8) -> ! {
 
     kernel::process::scheduler::init_scheduler();
     kernel::memory::heap::init_heap();
+
+    // The frame allocator backs `mmap`. Its bitmap lives on the kernel heap, so
+    // it can only be built once `init_heap` has run. Everything the boot path
+    // already owns -- low memory, the kernel image, the heap, the boot page
+    // tables and stack, the loaded programs and their stack/heap windows -- is
+    // reserved so `mmap` can never hand it out.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut regions = [kernel::memory::MemoryRegion::new(
+            kernel::memory::PhysAddr::new(0),
+            0,
+        ); MAX_USABLE_REGIONS];
+        let count = unsafe { collect_usable_regions(boot_info, &mut regions) };
+        if count == 0 {
+            kprintln!("frames:    boot memory map unusable");
+        } else {
+            kernel::memory::frame_allocator::init_boot_allocator(&regions[..count], boot_info as u64);
+            kprintln!("frames:    allocator ready");
+        }
+    }
 
     kprintln!("heap:      ready");
 

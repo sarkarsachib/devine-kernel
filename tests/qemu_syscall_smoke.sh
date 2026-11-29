@@ -221,6 +221,20 @@ if grep -qF "stress: malloc failed" "$LOG" || grep -qF "stress: heap corrupt" "$
     fail "stress reported a heap failure"
 fi
 
+# The mmap edges `stress` does not cover: MAP_FIXED onto free and occupied
+# frames, a fixed address inside kernel memory, a PROT_READ mapping refusing a
+# write, a partial munmap trimming the front of a mapping, and a double munmap.
+# Every case prints its own line, so one green summary line is not enough.
+send_line "mmapcheck"
+assert_line "mmapcheck: MAP_FIXED onto a free range: ok" "MAP_FIXED landing at the requested address"
+assert_line "mmapcheck: MAP_FIXED onto an occupied range (ENOMEM): ok" "MAP_FIXED refusing occupied frames"
+assert_line "mmapcheck: MAP_FIXED overlapping a mapping (ENOMEM): ok" "MAP_FIXED refusing partial overlap"
+assert_line "mmapcheck: MAP_FIXED below the mmap window (EINVAL): ok" "MAP_FIXED refusing kernel memory"
+assert_line "mmapcheck: write into a read-only mapping (EFAULT): ok" "a PROT_READ mapping rejecting writes"
+assert_line "mmapcheck: partial munmap trims the front page: ok" "partial munmap trimming a mapping"
+assert_line "mmapcheck: double munmap (EINVAL): ok" "a double munmap being refused"
+assert_line "mmapcheck: all mmap edges behaved" "every mmap edge case passing"
+
 # Every external command forks and execs, and its syscalls must not leave a
 # copy of the process behind: a per-command leak of the loaded image exhausted
 # the 1 MiB kernel heap after about eight commands. Nothing earlier in this

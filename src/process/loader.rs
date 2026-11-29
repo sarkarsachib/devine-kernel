@@ -52,6 +52,12 @@ pub fn exec_into_process(
 
     let loaded = load_executable(image, arch, &process.address_space, argv, envp)?;
 
+    // The new image does not inherit the old one's anonymous mappings: their
+    // frames have to go back to the allocator, and ring 3 must stop being able
+    // to reach them now that the program that owned them is gone.
+    let stale = core::mem::take(&mut process.address_space.mmap_regions);
+    super::release_mmap_regions(&stale);
+
     for segment in &loaded.segments {
         let start = segment.vaddr.0;
         let end = start + segment.mem_size as u64;

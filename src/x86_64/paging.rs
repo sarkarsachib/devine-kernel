@@ -155,8 +155,13 @@ pub fn mark_user_pages(addr: u64, len: usize, flags: PageFlags) -> Result<(), &'
 
             let pt = (pde & ADDR_MASK) as *mut u64;
             let mut entry = *pt.add(pt_idx) | USER;
+            // Writability is decided by the caller, not inherited from a
+            // previous mapping of the same frames: a run returned by `munmap`
+            // can be handed out again read-only.
             if flags.contains(PageFlags::WRITABLE) {
                 entry |= WRITABLE;
+            } else {
+                entry &= !WRITABLE;
             }
             if flags.contains(PageFlags::NO_EXECUTE) {
                 entry |= NO_EXECUTE;
@@ -164,6 +169,64 @@ pub fn mark_user_pages(addr: u64, len: usize, flags: PageFlags) -> Result<(), &'
                 entry &= !NO_EXECUTE;
             }
             *pt.add(pt_idx) = entry;
+        }
+
+        invlpg(page);
+        page += 0x1000;
+    }
+
+    Ok(())
+}
+
+/// Drop the USER bit on every 4 KiB page covering `[addr, addr + len)`.
+///
+/// Used by `munmap`: the kernel may still reach the frames, but ring 3 must not
+/// once the run has gone back to the frame allocator and can be handed to
+/// another process.
+pub fn unmark_user_pages(addr: u64, len: usize) -> Result<(), &'static str> {
+    if len == 0 {
+        return Ok(());
+    }
+
+    let start = addr & !0xFFF;
+    let end = (addr + len as u64 + 0xFFF) & !0xFFF;
+    if end > 0x1_0000_0000 {
+        return Err("range outside the identity-mapped window");
+    }
+
+    let pml4 = (read_cr3() & ADDR_MASK) as *mut u64;
+
+    let mut page = start;
+    while page < end {
+        let pml4_idx = ((page >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((page >> 30) & 0x1FF) as usize;
+        let pd_idx = ((page >> 21) & 0x1FF) as usize;
+        let pt_idx = ((page >> 12) & 0x1FF) as usize;
+
+        unsafe {
+            let pml4e = *pml4.add(pml4_idx);
+            if pml4e & PRESENT == 0 {
+                return Err("PML4 entry not present");
+            }
+            let pdpt = (pml4e & ADDR_MASK) as *mut u64;
+            let pdpte = *pdpt.add(pdpt_idx);
+            if pdpte & PRESENT == 0 || pdpte & HUGE_PAGE != 0 {
+                // Never marked user, so nothing to revoke.
+                page += 0x1000;
+                continue;
+            }
+            let pd = (pdpte & ADDR_MASK) as *mut u64;
+            let pde = *pd.add(pd_idx);
+            if pde & PRESENT == 0 || pde & HUGE_PAGE != 0 {
+                // A huge page here was never split for a user mapping.
+                page += 0x1000;
+                continue;
+            }
+            let pt = (pde & ADDR_MASK) as *mut u64;
+            let entry = *pt.add(pt_idx);
+            if entry & PRESENT != 0 {
+                *pt.add(pt_idx) = (entry & !(USER | WRITABLE)) | NO_EXECUTE;
+            }
         }
 
         invlpg(page);

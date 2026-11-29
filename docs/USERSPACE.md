@@ -46,15 +46,17 @@ The minimal libc exposes the following syscalls:
 | `getdents` | 14 | Enumerates a directory fd (used by `opendir`/`readdir`) |
 | `stat`  | 26 | Fills a `struct stat` from the in-memory filesystem |
 | `brk`   | 7 | Tracks a per-process break inside the heap window; `brk(0)` returns the current break, and libc `malloc` grows the heap through it |
+| `mmap`  | 5 | Anonymous mappings only: allocates real frames, zeroes them, maps them user-accessible and returns the address |
+| `munmap` | 6 | Releases a tracked mapping's frames and revokes ring 3 access to them |
 | `fork`  | 1 | Copies the current process |
 | `exec`  | 2 | Loads a new ELF via the in-kernel loader |
 | `wait`  | 3 | Blocks on child exit |
 | `exit`  | 0 | Terminates the current thread |
 | `getpid` | 4 | Returns the numeric PID |
 
-`pipe` (13) and `dup2` (23) also have libc wrappers. The kernel implements
-`mmap`, `munmap`, `ioctl`, `yield` and `clone`, but the minimal libc does not
-wrap them yet. `fstat` exists but returns `-ENOSYS` because the ABI has no
+`pipe` (13), `dup2` (23), `mmap` (5) and `munmap` (6) also have libc wrappers.
+The kernel implements `ioctl`, `yield` and `clone` too, but the minimal libc does
+not wrap them yet. `fstat` exists but returns `-ENOSYS` because the ABI has no
 `fstat` number.
 
 The fd table of every process starts with fd 0 = stdin, fd 1 = stdout and

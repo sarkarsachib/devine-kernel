@@ -7,7 +7,11 @@ use std::{collections::VecDeque, string::String, vec::Vec};
 
 use spin::Mutex;
 
-use crate::memory::{frame_allocator::allocate_frame, paging::Page, VirtAddr};
+use crate::memory::{
+    frame_allocator::{allocate_contiguous_frames, deallocate_frames, reserve_contiguous_at},
+    paging::PageFlags,
+    PhysAddr, VirtAddr, PAGE_SIZE,
+};
 use crate::process::{
     self,
     create_process,
@@ -750,29 +754,197 @@ fn sys_getpid(_: SyscallArgs) -> SyscallResult {
     Ok(thread.process_id.0)
 }
 
-fn sys_mmap(args: SyscallArgs) -> SyscallResult {
-    let addr = args.a1;
-    let length = args.a2;
+/// Anonymous mapping protections and flags, mirroring
+/// `userspace/libc/include/kuser.h`.
+const PROT_READ: usize = 1;
+const PROT_WRITE: usize = 2;
+const PROT_EXEC: usize = 4;
+const MAP_FIXED: usize = 0x10;
+const MAP_ANONYMOUS: usize = 0x20;
 
-    if length == 0 {
+/// Lowest address `mmap` hands out or accepts for `MAP_FIXED`.
+///
+/// Everything below it is the kernel image, a loaded program's segments or a
+/// per-process stack/heap window, and all of those assume the frames they run
+/// on are theirs.
+const MMAP_MIN_ADDR: u64 = 0x0200_0000;
+
+/// The boot identity map stops here; `mark_user_pages` cannot expose memory
+/// above it.
+const MMAP_MAX_ADDR: u64 = 0x1_0000_0000;
+
+fn page_align_up(length: usize) -> Result<usize, Errno> {
+    length
+        .checked_add(PAGE_SIZE - 1)
+        .map(|value| value & !(PAGE_SIZE - 1))
+        .ok_or(Errno::EINVAL)
+}
+
+fn sys_mmap(args: SyscallArgs) -> SyscallResult {
+    let prot = args.a3;
+    let flags = args.a4;
+    let offset = args.a6;
+
+    let len = page_align_up(args.a2)?;
+    if len == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // `mark_user_pages` always grants the USER bit, so a PROT_NONE mapping
+    // would quietly read as readable. Refuse it rather than lie about it.
+    if prot & (PROT_READ | PROT_WRITE) == 0 {
+        return Err(Errno::EINVAL);
+    }
+    // There is no page cache to map a file from, and no shared mappings.
+    if flags & MAP_ANONYMOUS == 0 || offset != 0 {
+        return Err(Errno::ENOSYS);
+    }
+
+    let count = len / PAGE_SIZE;
+    let pid = current_process_id()?;
+    if process::get_process(pid).is_none() {
+        return Err(Errno::ESRCH);
+    }
+
+    // Every process shares the boot identity map, so a mapping has to live at
+    // the physical address of its frames: the frames must be one contiguous
+    // run, and `MAP_FIXED` can only succeed where those exact frames are free.
+    let start = if flags & MAP_FIXED != 0 {
+        let start = args.a1 as u64 & !(PAGE_SIZE as u64 - 1);
+        if start < MMAP_MIN_ADDR || start.saturating_add(len as u64) > MMAP_MAX_ADDR {
+            return Err(Errno::EINVAL);
+        }
+        if overlaps_mmap_region(pid, start, len)? {
+            return Err(Errno::ENOMEM);
+        }
+        reserve_contiguous_at(PhysAddr(start), count)
+            .ok_or(Errno::ENOMEM)?
+            .start_address
+            .0
+    } else {
+        // The address argument is only a hint: the frames decide the address.
+        allocate_contiguous_frames(count)
+            .ok_or(Errno::ENOMEM)?
+            .start_address
+            .0
+    };
+
+    if start < MMAP_MIN_ADDR || start.saturating_add(len as u64) > MMAP_MAX_ADDR {
+        deallocate_frames(PhysAddr(start), count);
+        return Err(Errno::ENOMEM);
+    }
+
+    // The frames may still hold another process's data: a fresh mapping reads
+    // as zeroes.
+    unsafe {
+        core::ptr::write_bytes(start as *mut u8, 0, len);
+    }
+
+    let mut page_flags = PageFlags::PRESENT | PageFlags::USER_ACCESSIBLE;
+    if prot & PROT_WRITE != 0 {
+        page_flags |= PageFlags::WRITABLE;
+    }
+    if prot & PROT_EXEC == 0 {
+        page_flags |= PageFlags::NO_EXECUTE;
+    }
+    if loader::mark_user(start, len, page_flags).is_err() {
+        deallocate_frames(PhysAddr(start), count);
+        return Err(Errno::ENOMEM);
+    }
+
+    let mut table = process::PROCESS_TABLE.lock();
+    match table.get_process_mut(pid) {
+        Some(process) => process.address_space.mmap_regions.push(process::MmapRegion {
+            start,
+            len,
+            writable: prot & PROT_WRITE != 0,
+        }),
+        None => {
+            drop(table);
+            let _ = unmap_user_pages(start, len);
+            deallocate_frames(PhysAddr(start), count);
+            return Err(Errno::ESRCH);
+        }
+    }
+
+    Ok(start as usize)
+}
+
+fn sys_munmap(args: SyscallArgs) -> SyscallResult {
+    let addr = args.a1 as u64;
+    if args.a2 == 0 || addr % PAGE_SIZE as u64 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let len = page_align_up(args.a2)?;
+
+    let pid = current_process_id()?;
+    let tracked = {
+        let table = process::PROCESS_TABLE.lock();
+        let process = table.get_process(pid).ok_or(Errno::ESRCH)?;
+        process
+            .address_space
+            .mmap_regions
+            .iter()
+            .any(|region| region.start == addr && region.len >= len)
+    };
+    // Only unmaps that start at a tracked mapping's base are supported; the
+    // pages have to be known before their frames go back to the allocator.
+    if !tracked {
         return Err(Errno::EINVAL);
     }
 
-    let start_page = Page::containing_address(VirtAddr::new(addr as u64));
-    let num_pages = (length + 4095) / 4096;
+    unmap_user_pages(addr, len)?;
 
-    for i in 0..num_pages {
-        let _page = Page::containing_address(VirtAddr::new(
-            start_page.start_address.0 + (i * 4096) as u64,
-        ));
-        let _frame = allocate_frame().ok_or(Errno::ENOMEM)?;
+    {
+        let mut table = process::PROCESS_TABLE.lock();
+        if let Some(process) = table.get_process_mut(pid) {
+            if let Some(index) = process
+                .address_space
+                .mmap_regions
+                .iter()
+                .position(|region| region.start == addr && region.len >= len)
+            {
+                if process.address_space.mmap_regions[index].len == len {
+                    process.address_space.mmap_regions.remove(index);
+                } else {
+                    // The tail stays tracked so a later munmap of it is still
+                    // checked against frames that really exist.
+                    let region = &mut process.address_space.mmap_regions[index];
+                    region.start += len as u64;
+                    region.len -= len;
+                }
+            }
+        }
     }
 
-    Ok(addr)
+    deallocate_frames(PhysAddr(addr), len / PAGE_SIZE);
+    Ok(0)
 }
 
-fn sys_munmap(_: SyscallArgs) -> SyscallResult {
-    Ok(0)
+fn overlaps_mmap_region(pid: ProcessId, start: u64, len: usize) -> Result<bool, Errno> {
+    let end = start + len as u64;
+    let table = process::PROCESS_TABLE.lock();
+    let process = table.get_process(pid).ok_or(Errno::ESRCH)?;
+    Ok(process
+        .address_space
+        .mmap_regions
+        .iter()
+        .any(|region| start < region.end() && region.start < end))
+}
+
+/// Revoke ring 3's access to `[addr, addr + len)` in the shared page tables.
+///
+/// Only x86_64 has the identity map this edits; on aarch64 `mark_user` never
+/// succeeds, so there is never a mapping to revoke.
+fn unmap_user_pages(addr: u64, len: usize) -> Result<(), Errno> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::x86_64::paging::unmark_user_pages(addr, len).map_err(|_| Errno::EINVAL)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (addr, len);
+        Ok(())
+    }
 }
 
 fn sys_brk(args: SyscallArgs) -> SyscallResult {
@@ -1151,8 +1323,8 @@ pub fn take_stdout() -> Vec<u8> {
 const STAT_SIZE: usize = 88;
 
 /// Reject a user pointer that does not point inside one of the current
-/// process's user windows: an ELF load segment, its stack window or its heap
-/// window.
+/// process's user windows: an ELF load segment, its stack window, its heap
+/// window or one of its `mmap` regions.
 ///
 /// There is no per-process page table (every process shares the boot identity
 /// map), so a page-table walk would also bless kernel addresses. Checking the
@@ -1176,6 +1348,15 @@ fn validate_user_range(ptr: usize, len: usize, write: bool) -> Result<(), Errno>
     let (heap_bottom, heap_top) = loader::heap_window(pid);
     if (start >= stack_bottom && end <= stack_top) || (start >= heap_bottom && end <= heap_top) {
         return Ok(());
+    }
+
+    for region in &process.address_space.mmap_regions {
+        if start >= region.start && end <= region.end() {
+            if write && !region.writable {
+                return Err(Errno::EFAULT);
+            }
+            return Ok(());
+        }
     }
 
     if let Some(image) = process.image.as_ref() {
@@ -1330,8 +1511,13 @@ fn finalize_thread(tid: ThreadId, thread: thread::Thread, exit_code: usize) {
         process.remove_thread(tid);
         if process.threads.is_empty() {
             let parent = process.parent;
-            let _ = table.remove_process(thread.process_id);
+            let removed = table.remove_process(thread.process_id);
             drop(table);
+            // The process is gone: its anonymous mappings must not keep the
+            // frames they reserved, or every exit that used `mmap` leaks them.
+            if let Some(process) = removed {
+                process::release_mmap_regions(&process.address_space.mmap_regions);
+            }
             record_child_exit(parent, thread.process_id, exit_code);
             return;
         }

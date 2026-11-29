@@ -79,6 +79,95 @@ impl BitmapFrameAllocator {
         self.next_free = 0;
     }
 
+    /// Mark the frames covering `[start, start + size)` used.
+    pub fn reserve_range(&mut self, start: PhysAddr, size: usize) {
+        let end = start.0.saturating_add(size as u64);
+        let mut addr = start.0 & !((PAGE_SIZE as u64) - 1);
+        while addr < end {
+            let frame = Frame::containing_address(PhysAddr(addr));
+            if let Some(index) = self.frame_to_bit_index(frame) {
+                self.bitmap[index / 64] &= !(1u64 << (index % 64));
+            }
+            addr += PAGE_SIZE as u64;
+        }
+    }
+
+    /// Allocate `count` consecutive frames.
+    ///
+    /// `mmap` needs a run rather than single frames: the kernel identity-maps
+    /// memory, so a contiguous run of frames is also a contiguous run of user
+    /// addresses.
+    pub fn allocate_contiguous(&mut self, count: usize) -> Option<Frame> {
+        if count == 0 {
+            return None;
+        }
+
+        let mut offset = 0usize;
+        for region in &self.memory_regions {
+            let region_frames = region.size / PAGE_SIZE;
+            let mut run_start = 0usize;
+            let mut run_len = 0usize;
+
+            for index in 0..region_frames {
+                let global = offset + index;
+                let free = self.bitmap[global / 64] & (1u64 << (global % 64)) != 0;
+                if !free {
+                    run_len = 0;
+                    continue;
+                }
+                if run_len == 0 {
+                    run_start = index;
+                }
+                run_len += 1;
+                if run_len == count {
+                    for taken in run_start..run_start + count {
+                        let global = offset + taken;
+                        self.bitmap[global / 64] &= !(1u64 << (global % 64));
+                    }
+                    let start = PhysAddr(region.start.0 + (run_start * PAGE_SIZE) as u64);
+                    return Some(Frame {
+                        start_address: start,
+                    });
+                }
+            }
+
+            offset += region_frames;
+        }
+
+        None
+    }
+
+    /// Reserve exactly the frames starting at `start`.
+    ///
+    /// A fixed `mmap` address can only work when the frames behind it are
+    /// free, because the identity map forces a mapping to live at the physical
+    /// address of its frames.
+    pub fn reserve_contiguous_at(&mut self, start: PhysAddr, count: usize) -> Option<Frame> {
+        if count == 0 || start.0 % PAGE_SIZE as u64 != 0 {
+            return None;
+        }
+
+        let mut taken = Vec::new();
+        for i in 0..count {
+            let frame = Frame {
+                start_address: PhysAddr(start.0 + (i * PAGE_SIZE) as u64),
+            };
+            match self.frame_to_bit_index(frame) {
+                Some(index) if self.bitmap[index / 64] & (1u64 << (index % 64)) != 0 => {
+                    taken.push(index);
+                }
+                _ => return None,
+            }
+        }
+
+        for index in taken {
+            self.bitmap[index / 64] &= !(1u64 << (index % 64));
+        }
+        Some(Frame {
+            start_address: start,
+        })
+    }
+
     fn frame_to_bit_index(&self, frame: Frame) -> Option<usize> {
         let mut offset = 0;
         for region in &self.memory_regions {
@@ -148,9 +237,74 @@ pub fn allocate_frame() -> Option<Frame> {
     FRAME_ALLOCATOR.lock().as_mut()?.allocate_frame()
 }
 
+/// Allocate `count` consecutive frames, or `None` when no run is free.
+pub fn allocate_contiguous_frames(count: usize) -> Option<Frame> {
+    FRAME_ALLOCATOR.lock().as_mut()?.allocate_contiguous(count)
+}
+
+/// Reserve the frames starting at `start`.
+pub fn reserve_contiguous_at(start: PhysAddr, count: usize) -> Option<Frame> {
+    FRAME_ALLOCATOR.lock().as_mut()?.reserve_contiguous_at(start, count)
+}
+
+/// Mark the frames covering `[start, start + size)` used.
+pub fn reserve_frames(start: PhysAddr, size: usize) {
+    if let Some(allocator) = FRAME_ALLOCATOR.lock().as_mut() {
+        allocator.reserve_range(start, size);
+    }
+}
+
+/// Initialise the allocator from the boot memory map and mark everything the
+/// boot path already owns as used.
+///
+/// Without the reservations the bitmap starts with every frame free, so the
+/// first `mmap` would hand out the kernel image, the page tables or a loaded
+/// program.
+#[cfg(target_arch = "x86_64")]
+pub fn init_boot_allocator(regions: &[MemoryRegion], boot_info: u64) {
+    /// The kernel copies its embedded programs to their link addresses and
+    /// hands every process a stack and heap window; all of it sits below this
+    /// address (see `userspace/apps/Makefile` and `process::loader`).
+    const USER_WINDOW_END: u64 = 0x0200_0000;
+
+    extern "C" {
+        static __kernel_end: u8;
+    }
+
+    init_frame_allocator(regions);
+
+    // The kernel image owns everything up to `__kernel_end`, which already
+    // includes the heap, the boot page tables and the boot stack (all in
+    // `.bss`).
+    let kernel_end = unsafe { core::ptr::addr_of!(__kernel_end) as u64 };
+    let reserved_end = if kernel_end > USER_WINDOW_END {
+        kernel_end
+    } else {
+        USER_WINDOW_END
+    };
+    reserve_frames(PhysAddr(0), reserved_end as usize);
+
+    // The boot information block the loader wrote is still in use.
+    if boot_info != 0 {
+        reserve_frames(PhysAddr(boot_info & !0xfff), PAGE_SIZE);
+    }
+}
+
 pub fn deallocate_frame(frame: Frame) {
     if let Some(ref mut allocator) = *FRAME_ALLOCATOR.lock() {
         allocator.deallocate_frame(frame);
+    }
+}
+
+/// Return `count` consecutive frames starting at `start` to the allocator.
+///
+/// The inverse of `allocate_contiguous_frames` / `reserve_contiguous_at`, used
+/// by `munmap` and by the rollback path of a failed `mmap`.
+pub fn deallocate_frames(start: PhysAddr, count: usize) {
+    for i in 0..count {
+        deallocate_frame(Frame {
+            start_address: PhysAddr(start.0 + (i * PAGE_SIZE) as u64),
+        });
     }
 }
 

@@ -270,6 +270,24 @@ impl Default for FileDescriptorTable {
     }
 }
 
+/// One anonymous `mmap` region owned by a process.
+///
+/// `munmap` and process teardown need this list: a mapping lives at the
+/// physical address of the frames it was given, and those frames have to be
+/// handed back to the allocator by an address that no other structure records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmapRegion {
+    pub start: u64,
+    pub len: usize,
+    pub writable: bool,
+}
+
+impl MmapRegion {
+    pub fn end(&self) -> u64 {
+        self.start + self.len as u64
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AddressSpace {
     pub page_table_frame: Frame,
@@ -278,6 +296,8 @@ pub struct AddressSpace {
     pub heap_break: VirtAddr,
     pub stack_start: VirtAddr,
     pub stack_end: VirtAddr,
+    /// Anonymous mappings made with `sys_mmap`, oldest first.
+    pub mmap_regions: Vec<MmapRegion>,
 }
 
 impl AddressSpace {
@@ -289,6 +309,7 @@ impl AddressSpace {
             heap_break: VirtAddr::new(0x0000_1000_0000_0000),
             stack_start: VirtAddr::new(0x0000_7FFF_FFFF_0000),
             stack_end: VirtAddr::new(0x0000_8000_0000_0000),
+            mmap_regions: Vec::new(),
         }
     }
 
@@ -301,6 +322,9 @@ impl AddressSpace {
             heap_break: self.heap_break,
             stack_start: self.stack_start,
             stack_end: self.stack_end,
+            // A fork does not inherit the parent's mappings: they belong to
+            // frames the parent still owns.
+            mmap_regions: Vec::new(),
         })
     }
 }
@@ -398,6 +422,30 @@ impl ProcessTable {
 }
 
 pub static PROCESS_TABLE: Mutex<ProcessTable> = Mutex::new(ProcessTable::new());
+
+/// Revoke ring 3's access to a mapping and give its frames back.
+///
+/// Both halves matter when a process exits or replaces its image. Freeing the
+/// frames alone would leave the page tables still marking them user-accessible,
+/// so once the allocator handed a frame to someone else its previous owner
+/// could read it.
+pub fn release_mmap_region(region: &MmapRegion) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = crate::x86_64::paging::unmark_user_pages(region.start, region.len);
+    }
+    crate::memory::frame_allocator::deallocate_frames(
+        crate::memory::PhysAddr(region.start),
+        region.len / crate::memory::PAGE_SIZE,
+    );
+}
+
+/// Release every mapping in `regions`.
+pub fn release_mmap_regions(regions: &[MmapRegion]) {
+    for region in regions {
+        release_mmap_region(region);
+    }
+}
 
 
 pub fn create_process(

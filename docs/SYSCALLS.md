@@ -107,8 +107,8 @@ The authoritative table is in `src/syscall/mod.rs` (search for `SYSCALL_TABLE`).
 | 2 | `exec` | implemented — loads an ELF from the kernel's embedded program registry |
 | 3 | `wait` | implemented — blocks on a child, returns its pid and status |
 | 4 | `getpid` | implemented — returns the numeric pid |
-| 5 | `mmap` | partial — reserves frames for the range; fails with `-ENOMEM` because the frame allocator is never initialised |
-| 6 | `munmap` | stub — returns 0 without unmapping |
+| 5 | `mmap` | implemented — anonymous only (`MAP_ANONYMOUS`, offset 0): allocates contiguous frames, zeroes them, maps them user-accessible with the requested `PROT_` flags and tracks the region; range is `[0x0200_0000, 0x1_0000_0000)` |
+| 6 | `munmap` | implemented — unmaps a tracked region from its base, revokes ring 3 access and returns the frames to the allocator; a larger length trims the region's front |
 | 7 | `brk` | implemented — the whole per-process heap window is mapped at exec; `brk` tracks a per-process break inside it, `brk(0)` returns the current break, and an out-of-window request returns the unchanged break |
 | 8 | `clone` | implemented — creates a thread |
 | 9 | `write` | implemented — fds 1 and 2 go to the console and serial port; pipe write ends accept bytes |
