@@ -31,9 +31,15 @@ if [ -z "$QEMU_X86_64" ]; then
     exit 77
 fi
 
-QEMU_EXTRA=()
+# The assertions below require SMEP and SMAP, and QEMU's default qemu64 model
+# has neither, so the CPU model is part of the test rather than something the
+# caller has to remember: `max` turns on every feature this QEMU implements.
+# Extra arguments still append, so a caller can override the model (the last
+# `-cpu` wins) or pass firmware paths such as `-L ...`.
+QEMU_EXTRA=(-cpu max)
 if [ -n "${QEMU_EXTRA_ARGS:-}" ]; then
-    read -r -a QEMU_EXTRA <<< "$QEMU_EXTRA_ARGS"
+    read -r -a QEMU_EXTRA_USER <<< "$QEMU_EXTRA_ARGS"
+    QEMU_EXTRA+=("${QEMU_EXTRA_USER[@]}")
 fi
 
 WORK_DIR="$(mktemp -d)"
@@ -191,6 +197,17 @@ wait_for "userspace: entering ring 3 at 0x" "userspace ring 3 entry"
 assert_line "userspace: smep live" "SMEP being enabled before ring 3"
 assert_line "userspace: smap live" "SMAP being enabled before ring 3"
 assert_line "userspace: ring 0 read of an unvalidated user page faulted (EFAULT)" "ring 0 refusing an unvalidated user pointer"
+
+# The two stubs every syscall buffer copy goes through have fault fixups of
+# their own, and no ring 3 pointer can reach them: the validator rejects every
+# address outside the process's windows, and everything inside them is present
+# in the identity map. Boot therefore hands each stub an address that is really
+# absent (PML4 slot 2, 1 TiB) with the init process's tables installed. Each
+# copy must return EFAULT from its fixup instead of panicking in ring 0, and the
+# shell must still come up afterwards -- which the prompt and the commands
+# below prove.
+assert_line "usercopy: unmapped source page reported EFAULT through the copy fixup" "the from-user stub's fault fixup returning EFAULT"
+assert_line "usercopy: unmapped destination page reported EFAULT through the copy fixup" "the to-user stub's fault fixup returning EFAULT"
 
 wait_for "sh$ " "the shell prompt"
 echo "[boot-test] Kernel booted and userspace is running"

@@ -517,6 +517,40 @@ fn start_userspace() -> ! {
             0 => kprintln!("userspace: ring 0 read of an unvalidated user page did not fault"),
             _ => kprintln!("userspace: ring 0 read of an unvalidated user page skipped (no SMAP)"),
         }
+
+        // That self-test only reaches the probe stub's fixup entry. The two
+        // stubs every syscall buffer copy goes through have entries of their
+        // own, and no ring 3 pointer can reach them: `validate_user_range`
+        // rejects anything outside this process's windows, and every address
+        // inside them is present in the low 4 GiB identity map. An address at
+        // 1 TiB is neither -- only PML4 slot 0 exists in these tables -- so
+        // each stub's single user access takes a real page fault, is looked up
+        // in `USERCOPY_FIXUPS`, and resumes at the EFAULT return. Without the
+        // entries this would panic in ring 0; with them, boot carries on and
+        // the shell still comes up.
+        let mut byte = [0u8; 1];
+        const ABSENT: usize = 0x100_0000_0000;
+        let source_faulted =
+            kernel::syscall::usercopy::copy_from_user(&mut byte, ABSENT).is_err();
+        kprintln!(
+            "usercopy: unmapped source page {}",
+            if source_faulted {
+                "reported EFAULT through the copy fixup"
+            } else {
+                "was copied without faulting"
+            }
+        );
+        let destination_faulted =
+            kernel::syscall::usercopy::copy_to_user(ABSENT, &byte).is_err();
+        kprintln!(
+            "usercopy: unmapped destination page {}",
+            if destination_faulted {
+                "reported EFAULT through the copy fixup"
+            } else {
+                "was written without faulting"
+            }
+        );
+
         entry::enter_user(user.entry, user.stack);
     }
 }
