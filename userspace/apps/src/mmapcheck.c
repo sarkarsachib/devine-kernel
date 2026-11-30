@@ -145,6 +145,24 @@ int main(void) {
     }
     result("revoked pages fault syscall copies (EFAULT)", ok);
 
+    /* 7. A mmap/munmap loop must not drain the allocator. munmap cannot give
+     * the frames back while their entries are still named here, so the loop
+     * only stays alive if the next mmap takes that run back. 512 rounds of
+     * 256 KiB asks for 128 MiB in total, so leaking would run this 256 MiB
+     * machine out of frames long before the last round. */
+    ok = 1;
+    for (int i = 0; i < 512 && ok; i++) {
+        unsigned char *run = mmap(NULL, 64 * PAGE, PROT_READ | PROT_WRITE,
+                                  MAP_ANONYMOUS, -1, 0);
+        ok = run != (void *)-1;
+        if (ok) {
+            run[0] = (unsigned char)i;
+            run[64 * PAGE - 1] = (unsigned char)i;
+            ok = munmap(run, 64 * PAGE) == 0;
+        }
+    }
+    result("mmap/munmap loop reuses frames", ok);
+
     if (failures == 0) {
         say("mmapcheck: all mmap edges behaved\n");
         return 0;

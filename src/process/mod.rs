@@ -283,9 +283,10 @@ pub struct MmapRegion {
     /// Set by `munmap`: the page table entries are no longer present, but the
     /// range stays listed so the range check still accepts it. A copy through
     /// it then gets past the check and faults, which is the fault the
-    /// user-copy fixup recovers. The frames stay reserved until the process is
-    /// gone, because a leaf that is not present must never be handed to another
-    /// owner while this address space still names it.
+    /// user-copy fixup recovers. The frames stay reserved to this process -- a
+    /// leaf that is not present must never be handed to another owner while
+    /// this address space still names it -- and `sys_mmap` reuses them, so only
+    /// `release_mmap_region` gives the frames back.
     pub revoked: bool,
 }
 

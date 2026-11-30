@@ -9,7 +9,9 @@
 //! `exception_dispatch` looks a faulting RIP up in `USERCOPY_FIXUPS`, resumes at
 //! the fixup, and the stub then reports how many bytes were left instead of
 //! panicking in ring 0. The fixup, not the range check, is what keeps a bad
-//! pointer from taking the machine down.
+//! pointer from taking the machine down. The handler only records the fault;
+//! the wrapper prints it once the stub is back, so the fault path itself never
+//! takes the console lock.
 //!
 //! Kernel code that legitimately reaches a user page without copying bytes (the
 //! fork stack copy, the ELF loader writing a new image over the old one) uses
@@ -126,6 +128,36 @@ mod imp {
     "#
     );
 
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Set by the exception handler when a copy faulted, cleared by the wrapper
+    /// that owns the copy. `0` means nothing is pending.
+    static PENDING_FIXUP: AtomicU64 = AtomicU64::new(0);
+
+    /// Remember where a user copy faulted.
+    ///
+    /// This runs inside the exception handler, before the stub resumes, and it
+    /// must not touch the console: the copy can belong to a syscall that is
+    /// already holding the console lock to report progress, and taking it here
+    /// would deadlock the fault path instead of recovering from it. The line is
+    /// printed by [`report_fixup`] from the wrapper, once the stub has returned.
+    pub fn note_fixup(rip: u64) {
+        let _ = PENDING_FIXUP.compare_exchange(0, rip, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Print and clear the fault the exception handler recorded, if any.
+    fn report_fixup() {
+        let rip = PENDING_FIXUP.swap(0, Ordering::AcqRel);
+        if rip == 0 {
+            return;
+        }
+        let side = fixup_side(rip).unwrap_or("user");
+        let mut console = crate::drivers::serial::CONSOLE.lock();
+        console.send_buffer(b"usercopy: fixup recovered a ring 0 fault on the ");
+        console.send_buffer(side.as_bytes());
+        console.send_buffer(b" page\n");
+    }
+
     fn smap_active() -> bool {
         // SAFETY: the flag is a single byte written once, before ring 3 runs.
         unsafe { core::ptr::read_volatile(core::ptr::addr_of!(super::USERCOPY_SMAP_ACTIVE)) != 0 }
@@ -156,7 +188,11 @@ mod imp {
     pub fn smap_probe(ptr: usize) -> u32 {
         // SAFETY: the load faults rather than reading when SMAP works, and the
         // fixup table turns the fault into a return value.
-        unsafe { __usercopy_smap_probe(ptr as *const u8) }
+        let result = unsafe { __usercopy_smap_probe(ptr as *const u8) };
+        if result == 1 {
+            report_fixup();
+        }
+        result
     }
 
     /// Record whether CR4.SMAP is really enforced, so the stubs only emit
@@ -226,6 +262,10 @@ mod imp {
         if left == 0 {
             Ok(())
         } else {
+            // The fault itself is what proves the copy stopped: on a revoked
+            // page the range check passed and the stub's access was the first
+            // thing to fail.
+            report_fixup();
             Err(Errno::EFAULT)
         }
     }
@@ -240,6 +280,10 @@ mod imp {
         if left == 0 {
             Ok(())
         } else {
+            // The fault itself is what proves the copy stopped: on a revoked
+            // page the range check passed and the stub's access was the first
+            // thing to fail.
+            report_fixup();
             Err(Errno::EFAULT)
         }
     }
@@ -257,6 +301,8 @@ mod imp {
     }
 
     pub fn set_smap_active(_active: bool) {}
+
+    pub fn note_fixup(_rip: u64) {}
 
     pub fn fixup_for(_rip: u64) -> Option<u64> {
         None
@@ -287,5 +333,5 @@ pub static mut USERCOPY_SMAP_ACTIVE: u8 = 0;
 
 pub use imp::{
     allow_user_access, copy_from_user, copy_to_user, fixup_for, fixup_side, forbid_user_access,
-    set_smap_active, smap_probe,
+    note_fixup, set_smap_active, smap_probe,
 };

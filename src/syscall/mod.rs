@@ -895,28 +895,47 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
     // These are identity maps, so a mapping has to live at the physical address
     // of its frames: the frames must be one contiguous run, and `MAP_FIXED` can
     // only succeed where those exact frames are free.
-    let start = if flags & MAP_FIXED != 0 {
+    let (start, from_revoked) = if flags & MAP_FIXED != 0 {
         let start = args.a1 as u64 & !(PAGE_SIZE as u64 - 1);
         if start < MMAP_MIN_ADDR || start.saturating_add(len as u64) > MMAP_MAX_ADDR {
             return Err(Errno::EINVAL);
         }
-        if overlaps_mmap_region(pid, start, len)? {
-            return Err(Errno::ENOMEM);
+        // A revoked run at exactly this address is memory this process already
+        // owns: `munmap` keeps those frames reserved, so they can come back
+        // out here instead of the allocator refusing frames it never got.
+        match reuse_revoked_run(pid, Some(start), len)? {
+            Some(reused) => (reused, true),
+            None => {
+                if overlaps_mmap_region(pid, start, len)? {
+                    return Err(Errno::ENOMEM);
+                }
+                (
+                    reserve_contiguous_at(PhysAddr(start), count)
+                        .ok_or(Errno::ENOMEM)?
+                        .start_address
+                        .0,
+                    false,
+                )
+            }
         }
-        reserve_contiguous_at(PhysAddr(start), count)
-            .ok_or(Errno::ENOMEM)?
-            .start_address
-            .0
     } else {
         // The address argument is only a hint: the frames decide the address.
-        allocate_contiguous_frames(count)
-            .ok_or(Errno::ENOMEM)?
-            .start_address
-            .0
+        // A run this process already holds comes first, so a mmap/munmap loop
+        // reuses its frames instead of draining the allocator.
+        match reuse_revoked_run(pid, None, len)? {
+            Some(reused) => (reused, true),
+            None => (
+                allocate_contiguous_frames(count)
+                    .ok_or(Errno::ENOMEM)?
+                    .start_address
+                    .0,
+                false,
+            ),
+        }
     };
 
     if start < MMAP_MIN_ADDR || start.saturating_add(len as u64) > MMAP_MAX_ADDR {
-        deallocate_frames(PhysAddr(start), count);
+        discard_mapping(page_table, pid, start, len, count, from_revoked);
         return Err(Errno::ENOMEM);
     }
 
@@ -932,7 +951,7 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
     // allocator can hand those frames back here. Clearing through a leaf that
     // is not present would fault in ring 0 with no user copy to fix up.
     if loader::mark_user(page_table, start, len, page_flags).is_err() {
-        deallocate_frames(PhysAddr(start), count);
+        discard_mapping(page_table, pid, start, len, count, from_revoked);
         return Err(Errno::ENOMEM);
     }
 
@@ -955,8 +974,7 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
         }),
         None => {
             drop(table);
-            let _ = unmap_user_pages(page_table, start, len);
-            deallocate_frames(PhysAddr(start), count);
+            discard_mapping(page_table, pid, start, len, count, from_revoked);
             return Err(Errno::ESRCH);
         }
     }
@@ -1027,12 +1045,92 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
         }
     }
 
-    // The frames stay reserved until the process is gone: `release_mmap_regions`
-    // frees revoked runs just like live ones at exit or exec. Handing them back
-    // here would let the next `mmap` pick them up while this address space still
-    // has entries for those addresses, and the ring 0 zeroing of a reused frame
-    // would fault on a page with no user copy around it to fix up.
+    // The frames are not handed back to the allocator here. The entries just
+    // made not present are still in this address space, so a frame reused by
+    // someone else -- a page table the kernel zeroes through the identity map,
+    // say -- would fault in ring 0 with no user copy around it to fix up. They
+    // stay reserved to this process instead and `sys_mmap` takes them back
+    // through `reuse_revoked_run`, so a loop of mmap and munmap reuses one run
+    // rather than asking the allocator for more.
     Ok(0)
+}
+
+/// Hand back a revoked run of this process's frames, if one is long enough.
+///
+/// `munmap` cannot return the frames to the allocator: the page table entries it
+/// made not present stay in this address space, so a frame reused elsewhere
+/// would be written through a leaf that is not present, and ring 0 has no user
+/// copy to fix that up. The frames stay reserved to this process and the next
+/// `mmap` gets them from here, which is what keeps a mmap/munmap loop from
+/// draining the allocator.
+///
+/// With `at` set the run has to start at that address (`MAP_FIXED`); otherwise
+/// the first long enough run is used. The consumed part of the record is
+/// removed, or shrunk when the run is longer than the request, and the caller
+/// pushes the live record for the new mapping.
+/// Undo a mapping that failed after its frames had been picked.
+///
+/// A run taken back from `munmap` is not free memory: its frames are still
+/// reserved to this process, and its page table entries are still named here.
+/// Returning them to the allocator would hand the same frames to two owners, so
+/// the record goes back to `revoked` and the next `mmap` can take it again.
+fn discard_mapping(
+    page_table: u64,
+    pid: ProcessId,
+    start: u64,
+    len: usize,
+    count: usize,
+    from_revoked: bool,
+) {
+    let _ = unmap_user_pages(page_table, start, len);
+    if from_revoked {
+        let mut table = process::PROCESS_TABLE.lock();
+        if let Some(process) = table.get_process_mut(pid) {
+            process.address_space.mmap_regions.push(process::MmapRegion {
+                start,
+                len,
+                writable: false,
+                revoked: true,
+            });
+        }
+    } else {
+        deallocate_frames(PhysAddr(start), count);
+    }
+}
+
+fn reuse_revoked_run(
+    pid: ProcessId,
+    at: Option<u64>,
+    len: usize,
+) -> Result<Option<u64>, Errno> {
+    let mut table = process::PROCESS_TABLE.lock();
+    let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
+    let regions = &mut process.address_space.mmap_regions;
+    let index = match at {
+        Some(addr) => regions
+            .iter()
+            .position(|region| region.revoked && region.start == addr && region.len >= len),
+        None => regions
+            .iter()
+            .position(|region| region.revoked && region.len >= len),
+    };
+    let index = match index {
+        Some(index) => index,
+        None => return Ok(None),
+    };
+
+    let region = regions[index];
+    if region.len == len {
+        regions.remove(index);
+    } else {
+        regions[index] = process::MmapRegion {
+            start: region.start + len as u64,
+            len: region.len - len,
+            writable: region.writable,
+            revoked: true,
+        };
+    }
+    Ok(Some(region.start))
 }
 
 fn overlaps_mmap_region(pid: ProcessId, start: u64, len: usize) -> Result<bool, Errno> {

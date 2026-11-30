@@ -331,17 +331,13 @@ pub extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> u64 {
         // A copy that faulted is not a kernel bug: the stub recorded where to
         // resume, so hand that back and let it return EFAULT.
         if let Some(fixup) = crate::syscall::usercopy::fixup_for(frame.instruction_pointer) {
-            // Make the recovery observable: this is the path a syscall takes
-            // when it copies through a page `munmap` revoked -- the range is
-            // still tracked, so the range check let it through, and the copy
-            // faults on a page table entry that is no longer present.
-            let side = crate::syscall::usercopy::fixup_side(frame.instruction_pointer)
-                .unwrap_or("user");
-            let mut console = crate::drivers::serial::CONSOLE.lock();
-            console.send_buffer(b"usercopy: fixup recovered a ring 0 fault on the ");
-            console.send_buffer(side.as_bytes());
-            console.send_buffer(b" page\n");
-            drop(console);
+            // Make the recovery observable without printing here: this runs in
+            // a fault path, and the code that faulted may already hold the
+            // console lock (a syscall that reports progress around a copy), so
+            // taking it now would deadlock instead of recovering. The side is
+            // recorded and `usercopy::drain_fixups` prints the line once the
+            // copy has returned EFAULT.
+            crate::syscall::usercopy::note_fixup(frame.instruction_pointer);
             return fixup;
         }
         match vector {
