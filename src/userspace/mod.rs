@@ -24,6 +24,7 @@ mod images {
     pub static PTRCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/ptrcheck.elf");
     pub static MMAPCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/mmapcheck.elf");
     pub static FAULTCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/faultcheck.elf");
+    pub static ISOCHECK: &[u8] = include_bytes!("../../userspace/prebuilt/x86_64/isocheck.elf");
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -70,6 +71,15 @@ pub fn lookup(path: &str, _arch: TargetArch) -> Option<&'static [u8]> {
             None
         } else {
             Some(images::FAULTCHECK)
+        };
+    }
+    // Same reason: the stack-isolation probe only exists for x86_64.
+    #[cfg(target_arch = "x86_64")]
+    if path == "/usr/bin/isocheck" {
+        return if images::ISOCHECK.is_empty() {
+            None
+        } else {
+            Some(images::ISOCHECK)
         };
     }
 

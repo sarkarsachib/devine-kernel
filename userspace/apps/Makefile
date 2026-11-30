@@ -2,7 +2,7 @@ ARCH ?= x86_64
 BUILD_DIR := build/$(ARCH)
 LIBC_DIR ?= ../libc/build/$(ARCH)
 CC ?= gcc
-PROGRAMS := init shell cat ls stress ptrcheck mmapcheck faultcheck
+PROGRAMS := init shell cat ls stress ptrcheck mmapcheck faultcheck isocheck
 INCLUDES := -I../libc/include
 CFLAGS := -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -nostartfiles -Wall -Wextra -Os $(INCLUDES)
 LDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-T,../user.ld -Wl,--build-id=none
@@ -17,6 +17,7 @@ PROGRAM_BASE_stress := 0xc00000
 PROGRAM_BASE_ptrcheck := 0xe00000
 PROGRAM_BASE_mmapcheck := 0x1000000
 PROGRAM_BASE_faultcheck := 0x1200000
+PROGRAM_BASE_isocheck := 0x1400000
 LIBKUSER := $(LIBC_DIR)/libkuser.a
 
 ifeq ($(ARCH),x86_64)
