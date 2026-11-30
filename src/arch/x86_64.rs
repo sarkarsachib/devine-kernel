@@ -80,6 +80,63 @@ pub fn write_cr3(value: u64) {
     }
 }
 
+pub fn read_cr4() -> u64 {
+    let cr4: u64;
+    unsafe {
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+    }
+    cr4
+}
+
+pub fn write_cr4(value: u64) {
+    unsafe {
+        asm!("mov cr4, {}", in(reg) value, options(nostack));
+    }
+}
+
+/// Set CR4.SMEP and CR4.SMAP when the CPU advertises them.
+///
+/// Both bits are gated on CPUID.7.0:EBX so the kernel still boots under a CPU
+/// model without them; the returned pair says which bits are actually live, so
+/// the usercopy stubs only emit `stac`/`clac` when SMAP is really enforced.
+///
+/// SMEP stops ring 0 from executing a user page. SMAP stops ring 0 from reading
+/// or writing one unless RFLAGS.AC is set, which is why every user buffer goes
+/// through `syscall::usercopy` once this runs.
+pub fn enable_smep_smap() -> (bool, bool) {
+    // The CPUID feature bits are not the CR4 bits: CPUID.7.0:EBX has SMEP at
+    // bit 7 and SMAP at bit 20, while CR4 has SMEP at bit 20 and SMAP at bit
+    // 21. Using the CPUID positions for CR4 would set PGE and SMEP and leave
+    // SMAP off entirely.
+    const CPUID_SMEP: u32 = 1 << 7;
+    const CPUID_SMAP: u32 = 1 << 20;
+    const CR4_SMEP: u64 = 1 << 20;
+    const CR4_SMAP: u64 = 1 << 21;
+
+    let leaf = crate::x86_64::cpu::cpuid(7, 0);
+    let has_smep = leaf.ebx & CPUID_SMEP != 0;
+    let has_smap = leaf.ebx & CPUID_SMAP != 0;
+    if !has_smep && !has_smap {
+        return (false, false);
+    }
+
+    let mut cr4 = read_cr4();
+    if has_smep {
+        cr4 |= CR4_SMEP;
+    }
+    if has_smap {
+        cr4 |= CR4_SMAP;
+    }
+    write_cr4(cr4);
+
+    // Re-read: the bits only count if the write really took them.
+    let live = read_cr4();
+    (
+        has_smep && live & CR4_SMEP != 0,
+        has_smap && live & CR4_SMAP != 0,
+    )
+}
+
 pub fn io_wait() {
     unsafe {
         asm!("out 0x80, al", in("al") 0u8, options(nomem, nostack));

@@ -43,9 +43,12 @@ mod x86_64 {
         write_msr(0xC000_0081, star);
         // LSTAR: the `syscall` entry point.
         write_msr(0xC000_0082, syscall_entry_addr());
-        // FMASK: clear IF and DF on entry so the handler runs with interrupts
-        // masked, exactly like a normal interrupt gate.
-        write_msr(0xC000_0084, 0x200 | 0x400);
+        // FMASK: clear IF, DF and AC on entry so the handler runs with
+        // interrupts masked, exactly like a normal interrupt gate. AC (bit 18)
+        // is the SMAP bypass: leaving it set would let a ring 3 program hand
+        // ring 0 a window in which every user page is readable. `sysret`
+        // restores the caller's own flags from r11, so the program keeps AC.
+        write_msr(0xC000_0084, 0x200 | 0x400 | 0x4_0000);
         // NX must be live before ring 3 touches a read-only segment: the
         // loaders mark those pages no-execute.
         crate::x86_64::paging::enable_nx();

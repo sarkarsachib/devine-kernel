@@ -59,12 +59,24 @@ pub fn exec_into_process(
     let stale = core::mem::take(&mut process.address_space.mmap_regions);
     super::release_mmap_regions(page_table, &stale);
 
+    // Validate every header before writing a byte: a bad one must not leave the
+    // copies below half-applied.
     for segment in &loaded.segments {
         let start = segment.vaddr.0;
         let end = start + segment.mem_size as u64;
         if start == 0 || end > 0x1_0000_0000 || segment.data.len() > segment.mem_size {
             return Err(ElfLoaderError::InvalidProgramHeader);
         }
+    }
+
+    // The new image is written over the old one, and the old image's pages --
+    // like this process's stack window -- are user accessible in the tables
+    // that are live right now, so ring 0 may only touch them inside an
+    // explicit SMAP window. The window is closed before any fallible
+    // page-table edit, so no early return can leave AC set on kernel flags.
+    crate::syscall::usercopy::allow_user_access();
+    for segment in &loaded.segments {
+        let start = segment.vaddr.0;
         unsafe {
             core::ptr::copy_nonoverlapping(
                 segment.data.as_ptr(),
@@ -78,7 +90,6 @@ pub fn exec_into_process(
                 segment.mem_size - segment.data.len(),
             );
         }
-        mark_user(page_table, start, segment.mem_size, segment.flags)?;
     }
 
     let sp = loaded.stack.user_sp.0;
@@ -88,6 +99,11 @@ pub fn exec_into_process(
             sp as *mut u8,
             loaded.stack.data.len(),
         );
+    }
+    crate::syscall::usercopy::forbid_user_access();
+
+    for segment in &loaded.segments {
+        mark_user(page_table, segment.vaddr.0, segment.mem_size, segment.flags)?;
     }
     mark_user(
         page_table,

@@ -182,6 +182,16 @@ exec 3> "$FIFO"
 wait_for "Devine kernel booting" "the boot banner"
 wait_for "Devine kernel initialized successfully" "kernel initialisation"
 wait_for "userspace: entering ring 3 at 0x" "userspace ring 3 entry"
+
+# SMEP and SMAP must be live before the first ring 3 instruction, and the
+# kernel's own self-test must show that a raw ring 0 read of an unvalidated
+# user pointer faults instead of returning the byte. The self-test runs with
+# the init process's own tables installed, so the page it probes is user
+# accessible and only SMAP can stop the read.
+assert_line "userspace: smep live" "SMEP being enabled before ring 3"
+assert_line "userspace: smap live" "SMAP being enabled before ring 3"
+assert_line "userspace: ring 0 read of an unvalidated user page faulted (EFAULT)" "ring 0 refusing an unvalidated user pointer"
+
 wait_for "sh$ " "the shell prompt"
 echo "[boot-test] Kernel booted and userspace is running"
 

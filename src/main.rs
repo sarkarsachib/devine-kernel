@@ -483,11 +483,40 @@ fn start_userspace() -> ! {
 
     kprintln!("userspace: entering ring 3 at {:#x}", user.entry);
 
+    // From here on ring 0 must not read or write a user page (SMAP) or execute
+    // one (SMEP). Both bits are gated on CPUID so a CPU without them still
+    // boots, and `set_smap_active` records whether SMAP really took: the copy
+    // stubs only emit `stac`/`clac` when it did.
+    let (smep, smap) = kernel::arch::x86_64::enable_smep_smap();
+    kernel::syscall::usercopy::set_smap_active(smap);
+    kprintln!(
+        "userspace: smep {}",
+        if smep { "live" } else { "absent" }
+    );
+    kprintln!(
+        "userspace: smap {}",
+        if smap { "live" } else { "absent" }
+    );
+
     unsafe {
         entry::init();
         // From here on ring 3 runs in the init process's own tables: only its
         // own segments and windows are user accessible.
         kernel::process::activate_page_table(user.page_table);
+
+        // Self-test. With this process's tables installed, its stack page is
+        // user accessible, so a raw ring 0 load of it with AC clear is exactly
+        // what SMAP exists to stop. The probe's own fixup entry turns the fault
+        // into a return value, so a fault proves the pointer was never read,
+        // and a plain 0 proves ring 0 walked a user page without the kernel
+        // noticing -- the hole this slice closes.
+        match kernel::syscall::usercopy::smap_probe(user.stack as usize) {
+            1 => kprintln!(
+                "userspace: ring 0 read of an unvalidated user page faulted (EFAULT)"
+            ),
+            0 => kprintln!("userspace: ring 0 read of an unvalidated user page did not fault"),
+            _ => kprintln!("userspace: ring 0 read of an unvalidated user page skipped (no SMAP)"),
+        }
         entry::enter_user(user.entry, user.stack);
     }
 }

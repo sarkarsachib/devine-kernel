@@ -33,6 +33,7 @@ use crate::userspace;
 use crate::drivers::serial::SERIAL1;
 
 pub mod entry;
+pub mod usercopy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -653,6 +654,9 @@ fn fork_stack_window(
         return Err(Errno::EFAULT);
     }
     let len = (parent_top - parent_bottom) as usize;
+    // The source is the parent's user stack: ring 0 may only read it inside an
+    // explicit SMAP window.
+    usercopy::allow_user_access();
     unsafe {
         core::ptr::copy_nonoverlapping(
             parent_bottom as *const u8,
@@ -660,6 +664,7 @@ fn fork_stack_window(
             len,
         );
     }
+    usercopy::forbid_user_access();
     loader::mark_user(
         child_page_table,
         child_bottom,
@@ -702,6 +707,9 @@ fn retarget_copied_stack(
     child_top: u64,
 ) {
     let delta = child_bottom.wrapping_sub(parent_bottom);
+    // The words read and rewritten here are the child's copy of a user stack
+    // window, so the whole sweep runs inside an explicit SMAP window.
+    usercopy::allow_user_access();
     let mut word = child_rsp & !7;
     while word + 8 <= child_top {
         unsafe {
@@ -713,6 +721,7 @@ fn retarget_copied_stack(
         }
         word += 8;
     }
+    usercopy::forbid_user_access();
 }
 
 /// Rebase the callee-saved registers that still address the parent's stack
@@ -808,9 +817,7 @@ fn sys_wait(args: SyscallArgs) -> SyscallResult {
 
     if let Some(zombie) = take_zombie(thread.process_id, args.a1) {
         if !status_ptr.is_null() {
-            unsafe {
-                status_ptr.write(zombie.status as i32);
-            }
+            usercopy::copy_to_user(args.a2, &(zombie.status as i32).to_ne_bytes())?;
         }
         return Ok(zombie.child.0);
     }
@@ -914,10 +921,13 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
     }
 
     // The frames may still hold another process's data: a fresh mapping reads
-    // as zeroes.
+    // as zeroes. The range can overlap one already user marked in this
+    // process's tables, so the clear runs in an explicit SMAP window.
+    usercopy::allow_user_access();
     unsafe {
         core::ptr::write_bytes(start as *mut u8, 0, len);
     }
+    usercopy::forbid_user_access();
 
     let mut page_flags = PageFlags::PRESENT | PageFlags::USER_ACCESSIBLE;
     if prot & PROT_WRITE != 0 {
@@ -1085,15 +1095,19 @@ fn sys_write(args: SyscallArgs) -> SyscallResult {
     let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
     let entry = process.file_descriptors.get(fd).ok_or(Errno::EBADF)?;
 
-    let data = unsafe { slice::from_raw_parts(buf as *const u8, len) };
+    // Fill a kernel buffer through the fault-tolerant copy: the range check
+    // passed, but the page can be unmapped before the copy reaches it.
+    let mut data: Vec<u8> = Vec::new();
+    data.resize(len, 0);
+    usercopy::copy_from_user(&mut data, buf)?;
 
     match &entry.object {
         FdObject::Stdout | FdObject::Stderr => {
-            USER_STDOUT.lock().extend_from_slice(data);
+            USER_STDOUT.lock().extend_from_slice(&data);
             
             // Also write to serial port
             let mut serial = SERIAL1.lock();
-            for &byte in data {
+            for &byte in data.iter() {
                 serial.send(byte);
             }
             
@@ -1103,7 +1117,7 @@ fn sys_write(args: SyscallArgs) -> SyscallResult {
             if end.kind() != crate::process::PipeEndKind::Write {
                 return Err(Errno::EBADF);
             }
-            Ok(end.write(data))
+            Ok(end.write(&data))
         }
         _ => Err(Errno::EPERM),
     }
@@ -1139,9 +1153,13 @@ fn sys_read(args: SyscallArgs) -> SyscallResult {
             if handle.is_dir {
                 return Err(Errno::EINVAL);
             }
-            let dst = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
-            let read = crate::memfs::read(handle.ino, handle.offset, dst);
+            let mut scratch: Vec<u8> = Vec::new();
+            scratch.resize(len, 0);
+            let read = crate::memfs::read(handle.ino, handle.offset, &mut scratch);
             if read > 0 {
+                // Only commit the file offset once the bytes really reached the
+                // user buffer.
+                usercopy::copy_to_user(buf, &scratch[..read])?;
                 let mut table = process::PROCESS_TABLE.lock();
                 if let Some(process) = table.get_process_mut(pid) {
                     if let Some(entry) = process.file_descriptors.get_mut(fd) {
@@ -1157,8 +1175,11 @@ fn sys_read(args: SyscallArgs) -> SyscallResult {
             if end.kind() != crate::process::PipeEndKind::Read {
                 return Err(Errno::EBADF);
             }
-            let dst = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
-            Ok(end.read(dst))
+            let mut scratch: Vec<u8> = Vec::new();
+            scratch.resize(len, 0);
+            let read = end.read(&mut scratch);
+            usercopy::copy_to_user(buf, &scratch[..read])?;
+            Ok(read)
         }
         FdObject::Stdin => {
             let mut stdin = USER_STDIN.lock();
@@ -1178,19 +1199,15 @@ fn sys_read(args: SyscallArgs) -> SyscallResult {
                 stdin = USER_STDIN.lock();
             }
 
-            let mut read = 0;
-            while read < len {
+            let mut scratch: Vec<u8> = Vec::new();
+            while scratch.len() < len {
                 match stdin.pop_front() {
-                    Some(byte) => {
-                        unsafe {
-                            ((buf as *mut u8).add(read)).write(byte);
-                        }
-                        read += 1;
-                    }
+                    Some(byte) => scratch.push(byte),
                     None => break,
                 }
             }
-            Ok(read)
+            usercopy::copy_to_user(buf, &scratch)?;
+            Ok(scratch.len())
         }
         _ => Err(Errno::EBADF),
     }
@@ -1266,60 +1283,71 @@ fn sys_getdents(args: SyscallArgs) -> SyscallResult {
 
     validate_user_range(buf, len, true)?;
 
-    let pid = current_process_id()?;
-    let mut table = process::PROCESS_TABLE.lock();
-    let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
-    let entry = process.file_descriptors.get_mut(fd).ok_or(Errno::EBADF)?;
-    let FdObject::File(handle) = &mut entry.object else {
-        return Err(Errno::EBADF);
-    };
-    if !handle.is_dir {
-        return Err(Errno::ENOTDIR);
-    }
+    let mut scratch: Vec<u8> = Vec::new();
+    scratch.resize(len, 0);
 
-    // Record layout: ino u64, next offset u64, reclen u16, type u8, pad, name.
-    const HEADER: usize = 20;
-    let mut written = 0usize;
-    loop {
-        let Some(dir_entry) = crate::memfs::dir_entry(handle.ino, handle.offset) else {
-            break;
+    let written = {
+        let pid = current_process_id()?;
+        let mut table = process::PROCESS_TABLE.lock();
+        let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
+        let entry = process.file_descriptors.get_mut(fd).ok_or(Errno::EBADF)?;
+        let FdObject::File(handle) = &mut entry.object else {
+            return Err(Errno::EBADF);
         };
-        let name = dir_entry.name.as_bytes();
-        let reclen = (HEADER + name.len() + 1 + 7) & !7;
-        if written + reclen > len {
-            break;
+        if !handle.is_dir {
+            return Err(Errno::ENOTDIR);
         }
 
-        let base = unsafe { (buf as *mut u8).add(written) };
-        unsafe {
-            core::ptr::write_bytes(base, 0, reclen);
-            core::ptr::write_unaligned(base as *mut u64, dir_entry.ino);
-            core::ptr::write_unaligned(
-                (base as *mut u64).add(1),
-                (handle.offset + 1) as u64,
-            );
-            core::ptr::write_unaligned(base.add(16) as *mut u16, reclen as u16);
-            *base.add(18) = dir_entry.entry_type;
-            core::ptr::copy_nonoverlapping(name.as_ptr(), base.add(HEADER), name.len());
+        // Record layout: ino u64, next offset u64, reclen u16, type u8, pad,
+        // name. The records are built in kernel memory and handed over in one
+        // copy at the end.
+        const HEADER: usize = 20;
+        let mut written = 0usize;
+        loop {
+            let Some(dir_entry) = crate::memfs::dir_entry(handle.ino, handle.offset) else {
+                break;
+            };
+            let name = dir_entry.name.as_bytes();
+            let reclen = (HEADER + name.len() + 1 + 7) & !7;
+            if written + reclen > len {
+                break;
+            }
+
+            let base = unsafe { scratch.as_mut_ptr().add(written) };
+            unsafe {
+                core::ptr::write_bytes(base, 0, reclen);
+                core::ptr::write_unaligned(base as *mut u64, dir_entry.ino);
+                core::ptr::write_unaligned(
+                    (base as *mut u64).add(1),
+                    (handle.offset + 1) as u64,
+                );
+                core::ptr::write_unaligned(base.add(16) as *mut u16, reclen as u16);
+                *base.add(18) = dir_entry.entry_type;
+                core::ptr::copy_nonoverlapping(name.as_ptr(), base.add(HEADER), name.len());
+            }
+
+            written += reclen;
+            handle.offset += 1;
         }
+        written
+    };
 
-        written += reclen;
-        handle.offset += 1;
-    }
-
+    usercopy::copy_to_user(buf, &scratch[..written])?;
     Ok(written)
 }
 
 fn sys_stat(args: SyscallArgs) -> SyscallResult {
     let path = read_user_cstring(args.a1)?;
     let stat = crate::memfs::stat(&path).ok_or(Errno::ENOENT)?;
-    let out = args.a2 as *mut u8;
-    if out.is_null() {
+    if args.a2 == 0 {
         return Err(Errno::EINVAL);
     }
     validate_user_range(args.a2, STAT_SIZE, true)?;
 
-    // Mirrors `struct stat` in userspace/libc/include/sys/stat.h.
+    // Mirrors `struct stat` in userspace/libc/include/sys/stat.h. The struct is
+    // assembled in kernel memory and copied out in one go.
+    let mut out_buf = [0u8; STAT_SIZE];
+    let out = out_buf.as_mut_ptr();
     unsafe {
         core::ptr::write_unaligned(out as *mut u64, 0);
         core::ptr::write_unaligned((out as *mut u64).add(1), stat.ino);
@@ -1336,12 +1364,13 @@ fn sys_stat(args: SyscallArgs) -> SyscallResult {
         core::ptr::write_unaligned((out as *mut u64).add(10), 0);
     }
 
+    usercopy::copy_to_user(args.a2, &out_buf)?;
+
     Ok(0)
 }
 
 fn sys_pipe(args: SyscallArgs) -> SyscallResult {
-    let pipefd_ptr = args.a1 as *mut u32;
-    if pipefd_ptr.is_null() {
+    if args.a1 == 0 {
         return Err(Errno::EINVAL);
     }
     validate_user_range(args.a1, 2 * core::mem::size_of::<u32>(), true)?;
@@ -1359,10 +1388,12 @@ fn sys_pipe(args: SyscallArgs) -> SyscallResult {
         .file_descriptors
         .allocate(0, true, FdObject::Pipe(write_end));
 
-    unsafe {
-        pipefd_ptr.add(0).write(read_fd);
-        pipefd_ptr.add(1).write(write_fd);
-    }
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(&read_fd.to_ne_bytes());
+    buf[4..].copy_from_slice(&write_fd.to_ne_bytes());
+    drop(table);
+
+    usercopy::copy_to_user(args.a1, &buf)?;
 
     Ok(0)
 }
@@ -1477,7 +1508,9 @@ fn read_user_cstring(ptr: usize) -> Result<String, Errno> {
         // end of the user's window before the terminating NUL appears.
         let addr = ptr.checked_add(offset).ok_or(Errno::EFAULT)?;
         validate_user_range(addr, 1, false)?;
-        let byte = unsafe { (addr as *const u8).read() };
+        let mut raw = [0u8; 1];
+        usercopy::copy_from_user(&mut raw, addr)?;
+        let byte = raw[0];
         if byte == 0 {
             break;
         }
@@ -1505,7 +1538,9 @@ fn read_user_string_array(ptr: usize) -> Result<Vec<String>, Errno> {
             .checked_add(index * core::mem::size_of::<usize>())
             .ok_or(Errno::EFAULT)?;
         validate_user_range(slot, core::mem::size_of::<usize>(), false)?;
-        let entry_ptr = unsafe { *(slot as *const usize) };
+        let mut raw = [0u8; core::mem::size_of::<usize>()];
+        usercopy::copy_from_user(&mut raw, slot)?;
+        let entry_ptr = usize::from_ne_bytes(raw);
         if entry_ptr == 0 {
             break;
         }

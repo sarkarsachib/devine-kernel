@@ -219,14 +219,46 @@ exception_pf_wrapper:
     jmp exception_common
     .size exception_pf_wrapper, . - exception_pf_wrapper
 
-// Stack on entry: [vector] [error] [rip] [cs] [rflags] [rsp] [ss].
-// `exception_dispatch` never returns: a ring-3 fault finalizes its thread and
-// switches to the next one, while a ring-0 fault panics the kernel.
+// Stack on entry: [vector] [error] [rip] [cs] [rflags].
+//
+// A ring-3 fault finalizes its thread and switches to the next one, and a
+// ring-0 fault panics, so the handler normally never returns. The one case it
+// does return is a fault inside a user copy: the handler leaves the fixup
+// address in rax, and this stub resumes there with every register the copy
+// stub was using intact, so the stub reports the shortfall as EFAULT instead
+// of taking the machine down.
 exception_common:
-    mov rdi, rsp
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+
     mov rbp, rsp
-    and rsp, -16
+    lea rdi, [rsp + 72]             // &ExceptionFrame
+    and rsp, -16                    // the call needs 16-byte alignment
     call exception_dispatch
+    mov rsp, rbp
+
+    test rax, rax                   // zero: no fixup, the handler went away
+    jz .Lno_fixup
+    mov [rsp + 88], rax             // frame.instruction_pointer
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16                     // drop the vector and the error code
+    iretq
+.Lno_fixup:
     ud2
 "#
 );
@@ -275,19 +307,27 @@ fn read_cr2() -> u64 {
     value
 }
 
-/// Decide what an exception means: a kernel bug, or one bad userspace process.
+/// Decide what an exception means: a kernel bug, one bad userspace process, or
+/// a user copy that hit an unmapped page.
 ///
-/// A fault taken in ring 0 is a kernel bug, so it still panics loudly. A fault
+/// A fault taken in ring 0 is a kernel bug, so it still panics loudly -- unless
+/// it happened at an address in the user-copy fixup table, in which case the
+/// fixup address is returned to the trampoline, which resumes there. A fault
 /// taken in ring 3 kills only the faulting thread: it is finalized exactly as
 /// if it had called `exit`, which releases its mappings and wakes its parent
 /// with a signal-style status, and then the CPU goes to the next thread.
 #[no_mangle]
-pub extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> ! {
+pub extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> u64 {
     use core::fmt::Write;
 
     let vector = frame.vector;
 
     if frame.code_segment & 3 != 3 {
+        // A copy that faulted is not a kernel bug: the stub recorded where to
+        // resume, so hand that back and let it return EFAULT.
+        if let Some(fixup) = crate::syscall::usercopy::fixup_for(frame.instruction_pointer) {
+            return fixup;
+        }
         match vector {
             14 => panic!(
                 "kernel page fault at {:#x} (error {:#x}, cr2 {:#x})",

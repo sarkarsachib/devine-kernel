@@ -104,9 +104,13 @@ fill_l2_table:
     mov $0x0, %edx
     wrmsr
 
-    // IA32_FMASK: clear IF/DF on entry.
+    // IA32_FMASK: clear IF/DF/AC on entry. AC (bit 18) is the SMAP bypass, so
+    // it must not survive a `syscall` into the kernel: otherwise a ring 3
+    // program could hand ring 0 an AC=1 window in which every user page is
+    // readable. `sysret` restores the caller's own flags from r11, so the
+    // program keeps its AC bit across the call.
     mov $0xC0000084, %ecx        // IA32_FMASK
-    mov $0x600, %eax
+    mov $0x60400, %eax
     mov $0x0, %edx
     wrmsr
     
