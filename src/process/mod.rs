@@ -314,7 +314,7 @@ impl AddressSpace {
     }
 
     pub fn clone_for_fork(&self) -> Option<Self> {
-        let frame = crate::memory::frame_allocator::allocate_frame()?;
+        let frame = new_page_table_frame()?;
         Some(Self {
             page_table_frame: frame,
             heap_start: self.heap_start,
@@ -429,10 +429,10 @@ pub static PROCESS_TABLE: Mutex<ProcessTable> = Mutex::new(ProcessTable::new());
 /// frames alone would leave the page tables still marking them user-accessible,
 /// so once the allocator handed a frame to someone else its previous owner
 /// could read it.
-pub fn release_mmap_region(region: &MmapRegion) {
+pub fn release_mmap_region(page_table: u64, region: &MmapRegion) {
     #[cfg(target_arch = "x86_64")]
     {
-        let _ = crate::x86_64::paging::unmark_user_pages(region.start, region.len);
+        let _ = crate::x86_64::paging::unmark_user_pages_in(page_table, region.start, region.len);
     }
     crate::memory::frame_allocator::deallocate_frames(
         crate::memory::PhysAddr(region.start),
@@ -440,10 +440,58 @@ pub fn release_mmap_region(region: &MmapRegion) {
     );
 }
 
-/// Release every mapping in `regions`.
-pub fn release_mmap_regions(regions: &[MmapRegion]) {
+/// Release every mapping in `regions` belonging to `page_table`'s space.
+pub fn release_mmap_regions(page_table: u64, regions: &[MmapRegion]) {
     for region in regions {
-        release_mmap_region(region);
+        release_mmap_region(page_table, region);
+    }
+}
+
+/// Allocate the root page table for a new process.
+///
+/// On x86_64 this builds a fresh identity-mapped PML4 that ring 3 can only
+/// reach through the bits the loader sets. aarch64 still runs every process on
+/// the single boot table, so the frame is an identity token there.
+pub fn new_page_table_frame() -> Option<Frame> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::x86_64::paging::new_address_space().map(|phys| Frame {
+            start_address: crate::memory::PhysAddr(phys),
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Some(Frame {
+            start_address: crate::memory::PhysAddr(0),
+        })
+    }
+}
+
+/// Load `page_table` into CR3, if the platform has per-process tables.
+pub fn activate_page_table(page_table: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::x86_64::paging::activate(page_table);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = page_table;
+    }
+}
+
+/// Queue the tables of an exited process for release.
+///
+/// They cannot go back to the allocator while CR3 still points at them, and the
+/// process is destroyed before the switch away from its last thread, so
+/// `activate_page_table` frees them once a different table is loaded.
+pub fn release_page_table(page_table: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::x86_64::paging::defer_release(page_table);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = page_table;
     }
 }
 

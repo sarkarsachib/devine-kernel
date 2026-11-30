@@ -527,11 +527,28 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
     let (_, thread) = current_thread_snapshot()?;
     let parent_process = process::get_process(thread.process_id).ok_or(Errno::ESRCH)?;
 
-    // No per-process page table: children share the boot identity map, so the
-    // frame here is only an identity token (same as the init process).
-    let new_page_frame = crate::memory::frame_allocator::Frame {
-        start_address: crate::memory::PhysAddr(0),
-    };
+    // The child gets tables of its own: nothing the parent mapped is user
+    // accessible there until this function marks it.
+    let new_page_frame = process::new_page_table_frame().ok_or(Errno::ENOMEM)?;
+    let child_page_table = new_page_frame.start_address.0;
+
+    // The child resumes at the parent's program counter, so its tables have to
+    // expose the image it runs from or its first fetch would fault.
+    if let Some(image) = parent_process.image.as_ref() {
+        for segment in &image.segments {
+            if loader::mark_user(
+                child_page_table,
+                segment.vaddr.0,
+                segment.mem_size,
+                segment.flags,
+            )
+            .is_err()
+            {
+                process::release_page_table(child_page_table);
+                return Err(Errno::ENOMEM);
+            }
+        }
+    }
     let child_security = parent_process.security.clone();
     let child_fds = parent_process.file_descriptors.inherit();
 
@@ -565,7 +582,25 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
     // on its own copy of the parent's stack window.
     let parent_ctx = crate::syscall::entry::captured_user_context();
     #[cfg(target_arch = "x86_64")]
-    let child_rsp = fork_stack_window(parent_process.id, child_pid, parent_ctx.rsp)?;
+    let child_rsp = {
+        let child_rsp = fork_stack_window(
+            parent_process.id,
+            child_pid,
+            child_page_table,
+            parent_ctx.rsp,
+        )?;
+        // The child's heap window starts empty, but `brk` hands out addresses
+        // from it, so it has to be writable in the child's own tables too.
+        let (heap_bottom, heap_top) = loader::heap_window(child_pid);
+        loader::mark_user(
+            child_page_table,
+            heap_bottom,
+            (heap_top - heap_bottom) as usize,
+            PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER_ACCESSIBLE,
+        )
+        .map_err(|_| Errno::ENOMEM)?;
+        child_rsp
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let child_rsp = parent_ctx.rsp;
 
@@ -599,14 +634,17 @@ fn sys_fork(_: SyscallArgs) -> SyscallResult {
 
 /// Give a forked child a private copy of the parent's stack window.
 ///
-/// All processes share one address space, so a child that resumed on the
-/// parent's stack would read whatever the parent pushed there after the fork
-/// (the return address of its `call wait`, for instance). Copy the whole window
-/// and return the matching stack pointer inside the child's copy.
+/// A child that resumed on the parent's addresses would read whatever the
+/// parent pushed there after the fork (the return address of its `call wait`,
+/// for instance), and the parent's window is not user accessible in the child's
+/// own tables anyway. Copy the whole window into the child's window, mark that
+/// copy user writable in `child_page_table`, and return the matching stack
+/// pointer inside it.
 #[cfg(target_arch = "x86_64")]
 fn fork_stack_window(
     parent: process::ProcessId,
     child: process::ProcessId,
+    child_page_table: u64,
     parent_rsp: u64,
 ) -> Result<u64, Errno> {
     let (parent_bottom, parent_top) = loader::stack_window(parent);
@@ -623,6 +661,7 @@ fn fork_stack_window(
         );
     }
     loader::mark_user(
+        child_page_table,
         child_bottom,
         len,
         crate::memory::paging::PageFlags::PRESENT
@@ -635,7 +674,45 @@ fn fork_stack_window(
     if child_rsp < child_bottom || child_rsp > child_top {
         return Err(Errno::EFAULT);
     }
+    retarget_copied_stack(parent_bottom, parent_top, child_bottom, child_rsp, child_top);
     Ok(child_rsp)
+}
+
+/// Point every word of the child's copy of the stack that still names the
+/// parent's window at the matching byte of the copy.
+///
+/// Only the bytes the parent had already used are copied up from `child_rsp`;
+/// everything below the stack pointer was never live and is left alone. The
+/// parent's window is supervisor-only in the child's tables, so a word that
+/// still names it would fault the first time the child followed it -- which is
+/// every caller that kept a pointer to one of its own locals across the fork.
+/// Anything inside the parent's window moves by the window delta, so it names
+/// the same byte of the child's copy.
+///
+/// This is a heuristic: a number that merely happens to fall inside the
+/// parent's window moves too. It is confined to the inherited frames of one
+/// window, and it is what lets a child keep its caller's locals without
+/// copy-on-write page tables.
+#[cfg(target_arch = "x86_64")]
+fn retarget_copied_stack(
+    parent_bottom: u64,
+    parent_top: u64,
+    child_bottom: u64,
+    child_rsp: u64,
+    child_top: u64,
+) {
+    let delta = child_bottom.wrapping_sub(parent_bottom);
+    let mut word = child_rsp & !7;
+    while word + 8 <= child_top {
+        unsafe {
+            let slot = word as *mut u64;
+            let value = core::ptr::read_unaligned(slot);
+            if value >= parent_bottom && value < parent_top {
+                core::ptr::write_unaligned(slot, value.wrapping_add(delta));
+            }
+        }
+        word += 8;
+    }
 }
 
 /// Rebase the callee-saved registers that still address the parent's stack
@@ -652,8 +729,7 @@ fn fork_stack_window(
 /// before the fork) cannot be fixed without guessing which words are pointers.
 /// They still rely on the parent-window allowance in `validate_user_range`.
 /// The complete fix is for the child to keep the parent's virtual addresses
-/// with copy-on-write pages, which is impossible while every process shares
-/// the single boot identity map.
+/// with copy-on-write pages, which this kernel does not have yet.
 #[cfg(target_arch = "x86_64")]
 fn rebase_fork_registers(
     parent: process::ProcessId,
@@ -771,8 +847,8 @@ const MAP_ANONYMOUS: usize = 0x20;
 /// on are theirs.
 const MMAP_MIN_ADDR: u64 = 0x0200_0000;
 
-/// The boot identity map stops here; `mark_user_pages` cannot expose memory
-/// above it.
+/// Every address space's identity map stops here; `mark_user` cannot expose
+/// memory above it.
 const MMAP_MAX_ADDR: u64 = 0x1_0000_0000;
 
 fn page_align_up(length: usize) -> Result<usize, Errno> {
@@ -803,13 +879,15 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
 
     let count = len / PAGE_SIZE;
     let pid = current_process_id()?;
-    if process::get_process(pid).is_none() {
-        return Err(Errno::ESRCH);
-    }
+    let page_table = {
+        let table = process::PROCESS_TABLE.lock();
+        let process = table.get_process(pid).ok_or(Errno::ESRCH)?;
+        process.address_space.page_table_frame.start_address.0
+    };
 
-    // Every process shares the boot identity map, so a mapping has to live at
-    // the physical address of its frames: the frames must be one contiguous
-    // run, and `MAP_FIXED` can only succeed where those exact frames are free.
+    // These are identity maps, so a mapping has to live at the physical address
+    // of its frames: the frames must be one contiguous run, and `MAP_FIXED` can
+    // only succeed where those exact frames are free.
     let start = if flags & MAP_FIXED != 0 {
         let start = args.a1 as u64 & !(PAGE_SIZE as u64 - 1);
         if start < MMAP_MIN_ADDR || start.saturating_add(len as u64) > MMAP_MAX_ADDR {
@@ -848,7 +926,7 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
     if prot & PROT_EXEC == 0 {
         page_flags |= PageFlags::NO_EXECUTE;
     }
-    if loader::mark_user(start, len, page_flags).is_err() {
+    if loader::mark_user(page_table, start, len, page_flags).is_err() {
         deallocate_frames(PhysAddr(start), count);
         return Err(Errno::ENOMEM);
     }
@@ -862,7 +940,7 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
         }),
         None => {
             drop(table);
-            let _ = unmap_user_pages(start, len);
+            let _ = unmap_user_pages(page_table, start, len);
             deallocate_frames(PhysAddr(start), count);
             return Err(Errno::ESRCH);
         }
@@ -879,14 +957,15 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
     let len = page_align_up(args.a2)?;
 
     let pid = current_process_id()?;
-    let tracked = {
+    let (tracked, page_table) = {
         let table = process::PROCESS_TABLE.lock();
         let process = table.get_process(pid).ok_or(Errno::ESRCH)?;
-        process
+        let tracked = process
             .address_space
             .mmap_regions
             .iter()
-            .any(|region| region.start == addr && region.len >= len)
+            .any(|region| region.start == addr && region.len >= len);
+        (tracked, process.address_space.page_table_frame.start_address.0)
     };
     // Only unmaps that start at a tracked mapping's base are supported; the
     // pages have to be known before their frames go back to the allocator.
@@ -894,7 +973,7 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
         return Err(Errno::EINVAL);
     }
 
-    unmap_user_pages(addr, len)?;
+    unmap_user_pages(page_table, addr, len)?;
 
     {
         let mut table = process::PROCESS_TABLE.lock();
@@ -933,18 +1012,19 @@ fn overlaps_mmap_region(pid: ProcessId, start: u64, len: usize) -> Result<bool, 
         .any(|region| start < region.end() && region.start < end))
 }
 
-/// Revoke ring 3's access to `[addr, addr + len)` in the shared page tables.
+/// Revoke ring 3's access to `[addr, addr + len)` in `page_table`.
 ///
-/// Only x86_64 has the identity map this edits; on aarch64 `mark_user` never
+/// Only x86_64 has per-process tables this edits; on aarch64 `mark_user` never
 /// succeeds, so there is never a mapping to revoke.
-fn unmap_user_pages(addr: u64, len: usize) -> Result<(), Errno> {
+fn unmap_user_pages(page_table: u64, addr: u64, len: usize) -> Result<(), Errno> {
     #[cfg(target_arch = "x86_64")]
     {
-        crate::x86_64::paging::unmark_user_pages(addr, len).map_err(|_| Errno::EINVAL)
+        crate::x86_64::paging::unmark_user_pages_in(page_table, addr, len)
+            .map_err(|_| Errno::EINVAL)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (addr, len);
+        let _ = (page_table, addr, len);
         Ok(())
     }
 }
@@ -1328,10 +1408,10 @@ const STAT_SIZE: usize = 88;
 /// process's user windows: an ELF load segment, its stack window, its heap
 /// window or one of its `mmap` regions.
 ///
-/// There is no per-process page table (every process shares the boot identity
-/// map), so a page-table walk would also bless kernel addresses. Checking the
-/// ranges the loader handed to this pid is what actually constrains a user
-/// pointer.
+/// The syscall handler runs in ring 0, where the USER bit is not enforced, so
+/// a pointer naming another process's window would be dereferenced happily.
+/// Checking the ranges the loader handed to this pid is what keeps a user
+/// argument inside the caller's own memory.
 ///
 /// `write` additionally requires a writable image segment; stack and heap
 /// windows are always mapped read-write.
@@ -1518,7 +1598,11 @@ pub(crate) fn finalize_thread(tid: ThreadId, thread: thread::Thread, exit_code: 
             // The process is gone: its anonymous mappings must not keep the
             // frames they reserved, or every exit that used `mmap` leaks them.
             if let Some(process) = removed {
-                process::release_mmap_regions(&process.address_space.mmap_regions);
+                let page_table = process.address_space.page_table_frame.start_address.0;
+                process::release_mmap_regions(page_table, &process.address_space.mmap_regions);
+                // The tables cannot go back to the allocator while CR3 still
+                // points at them; the next `activate` releases them.
+                process::release_page_table(page_table);
             }
             record_child_exit(parent, thread.process_id, exit_code);
             return;
@@ -1545,8 +1629,10 @@ mod tests {
     }
 
     fn create_minimal_process_with_thread(security: SecurityContext) -> (ProcessId, ThreadId) {
+        // The zero frame is the "no page table" sentinel: the host tests have no
+        // frame allocator, so there is nothing to allocate or release.
         let frame = Frame {
-            start_address: PhysAddr::new(0x1000),
+            start_address: PhysAddr::new(0),
         };
         let pid = create_process("test".into(), frame, security, FileDescriptorTable::new()).unwrap();
 

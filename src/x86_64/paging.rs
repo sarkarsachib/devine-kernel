@@ -1,19 +1,26 @@
-//! Ring-3 page permissions for the boot page tables.
+//! Per-process page tables.
 //!
-//! The boot stub identity-maps the first 4 GiB with 2 MiB huge pages in
-//! `boot_pml4`/`boot_pdpt`/`boot_pd`. There is no separate user address space:
-//! the image is copied to its linked virtual address and the covering entries
-//! get the USER bit, which is all ring 3 needs to touch those pages.
-//! Everything without the bit stays inaccessible from ring 3.
+//! Every `AddressSpace` is rooted at its own PML4, built by
+//! [`new_address_space`]. Each one identity-maps the first 4 GiB with 2 MiB
+//! pages, supervisor-only, so the kernel keeps reaching every frame whatever
+//! CR3 happens to be loaded. The USER bit is then set only inside the owner's
+//! own segments, stack and heap windows and its `mmap` regions, which is what
+//! makes another process's memory unreachable from ring 3 even though its
+//! address stays identity-mapped.
 //!
 //! Huge pages cannot express per-4 KiB permissions, but an ELF usually puts a
 //! read-only code segment and a writable data segment inside one 2 MiB page.
-//! `mark_user_pages` therefore splits a huge page into 4 KiB entries the first
-//! time it is asked to apply flags finer than the huge page can hold.
+//! [`mark_user_pages_in`] therefore splits a huge page into 4 KiB entries the
+//! first time it is asked to apply flags finer than the huge page can hold. The
+//! split tables come from the frame allocator and go back to it when the
+//! address space is destroyed.
 
+use crate::memory::frame_allocator::{allocate_frame, deallocate_frame, Frame};
 use crate::memory::paging::PageFlags;
+use crate::memory::PhysAddr;
+use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use spin::Mutex;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
@@ -28,20 +35,145 @@ const NO_EXECUTE: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-/// Page tables handed out when a huge page is split. A fresh kernel never
-/// needs more than a handful (one per 2 MiB window touched by a segment).
-const MAX_SPLIT_TABLES: usize = 32;
+/// Frames one address space starts with: the PML4, the PDPT that it points at
+/// and the four page directories behind that PDPT (4 x 1 GiB = 4 GiB).
+const TABLES_PER_SPACE: usize = 6;
+const DIRECTORIES: usize = 4;
+const HUGE_PAGE_SIZE: u64 = 0x20_0000;
 
-#[repr(C, align(4096))]
-struct SplitTable([u64; 512]);
+fn frame_at(address: u64) -> Frame {
+    Frame {
+        start_address: PhysAddr::new(address),
+    }
+}
 
-static mut SPLIT_TABLES: [SplitTable; MAX_SPLIT_TABLES] =
-    [const { SplitTable([0; 512]) }; MAX_SPLIT_TABLES];
-static SPLIT_TABLES_USED: AtomicUsize = AtomicUsize::new(0);
+/// Build a page table for a new process and return its PML4 frame address.
+///
+/// The identity map is supervisor-only: a page the owner never asked for stays
+/// present (the kernel needs every frame) but ring 3 cannot touch it.
+pub fn new_address_space() -> Option<u64> {
+    let mut frames = [0u64; TABLES_PER_SPACE];
+    let mut taken = 0;
+    while taken < TABLES_PER_SPACE {
+        match allocate_frame() {
+            Some(frame) => {
+                frames[taken] = frame.start_address.0;
+                taken += 1;
+            }
+            None => {
+                for address in &frames[..taken] {
+                    deallocate_frame(frame_at(*address));
+                }
+                return None;
+            }
+        }
+    }
+
+    let pml4 = frames[0];
+    let pdpt = frames[1];
+    unsafe {
+        let pml4_table = pml4 as *mut u64;
+        let pdpt_table = pdpt as *mut u64;
+        core::ptr::write_bytes(pml4_table, 0, 512);
+        core::ptr::write_bytes(pdpt_table, 0, 512);
+        *pml4_table = pdpt | PRESENT | WRITABLE;
+
+        for index in 0..DIRECTORIES {
+            let directory = frames[2 + index];
+            let entries = directory as *mut u64;
+            core::ptr::write_bytes(entries, 0, 512);
+            *pdpt_table.add(index) = directory | PRESENT | WRITABLE;
+            for entry in 0..512u64 {
+                let physical = index as u64 * 0x4000_0000 + entry * HUGE_PAGE_SIZE;
+                *entries.add(entry as usize) = physical | PRESENT | WRITABLE | HUGE_PAGE;
+            }
+        }
+    }
+
+    Some(pml4)
+}
+
+/// Give an address space's tables back to the frame allocator.
+///
+/// Walks the four page directories so the 4 KiB split tables `mark_user_pages_in`
+/// allocated are released too; without that a process that ever touched a
+/// segment would leak one frame per split page.
+pub fn destroy_address_space(pml4: u64) {
+    let pml4 = pml4 & ADDR_MASK;
+    if pml4 == 0 {
+        return;
+    }
+
+    unsafe {
+        let pml4_table = pml4 as *mut u64;
+        let pml4_entry = *pml4_table;
+        if pml4_entry & PRESENT == 0 {
+            return;
+        }
+
+        let pdpt = (pml4_entry & ADDR_MASK) as *mut u64;
+        for index in 0..DIRECTORIES {
+            let pdpt_entry = *pdpt.add(index);
+            if pdpt_entry & PRESENT == 0 || pdpt_entry & HUGE_PAGE != 0 {
+                continue;
+            }
+            let directory = (pdpt_entry & ADDR_MASK) as *mut u64;
+            for entry in 0..512 {
+                let pde = *directory.add(entry);
+                if pde & PRESENT != 0 && pde & HUGE_PAGE == 0 {
+                    deallocate_frame(frame_at(pde & ADDR_MASK));
+                }
+            }
+            deallocate_frame(frame_at(pdpt_entry & ADDR_MASK));
+        }
+        deallocate_frame(frame_at(pml4_entry & ADDR_MASK));
+        deallocate_frame(frame_at(pml4));
+    }
+}
+
+/// Page tables of processes that have exited, waiting for a CR3 that no longer
+/// points at them.
+static DEFERRED_RELEASE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Queue `page_table_phys` for release. The frames must not go back to the
+/// allocator while CR3 still points at them, and a process is destroyed before
+/// the switch away from its last thread.
+pub fn defer_release(page_table_phys: u64) {
+    if page_table_phys & ADDR_MASK != 0 {
+        DEFERRED_RELEASE.lock().push(page_table_phys & ADDR_MASK);
+    }
+}
+
+fn release_deferred(current: u64) {
+    let pending = {
+        let mut queue = DEFERRED_RELEASE.lock();
+        core::mem::take(&mut *queue)
+    };
+    for pml4 in pending {
+        if pml4 != current {
+            destroy_address_space(pml4);
+        }
+    }
+}
+
+/// Load `page_table_phys` into CR3 and release the tables of dead processes.
+///
+/// A disabled or zero table leaves the current one in place: the aarch64 build
+/// and the host tests have no page tables to switch.
+pub fn activate(page_table_phys: u64) {
+    let pml4 = page_table_phys & ADDR_MASK;
+    if pml4 == 0 {
+        return;
+    }
+    if crate::arch::x86_64::read_cr3() & ADDR_MASK != pml4 {
+        crate::arch::x86_64::write_cr3(pml4);
+    }
+    release_deferred(pml4);
+}
 
 /// Turn on `EFER.NXE` so the no-execute bit is architecturally defined.
 ///
-/// `mark_user_pages` sets bit 63 of a page entry for non-executable segments.
+/// `mark_user_pages_in` sets bit 63 of a page entry for non-executable pages.
 /// With `EFER.NXE` clear that bit is reserved and every access to such a page
 /// faults with a reserved-bit violation instead.
 pub fn enable_nx() {
@@ -59,23 +191,16 @@ pub fn enable_nx() {
         }
     }
 }
-fn read_cr3() -> u64 {
-    let cr3: u64;
-    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) }
-    cr3
-}
 
 fn invlpg(addr: u64) {
     unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)) }
 }
 
 fn take_split_table() -> Result<*mut u64, &'static str> {
-    let index = SPLIT_TABLES_USED.fetch_add(1, Ordering::SeqCst);
-    if index >= MAX_SPLIT_TABLES {
-        return Err("out of page tables for splitting a huge page");
-    }
-    let table = unsafe { &mut SPLIT_TABLES[index] };
-    Ok(table.0.as_mut_ptr())
+    let frame = allocate_frame().ok_or("out of frames for a page table")?;
+    let table = frame.start_address.0 as *mut u64;
+    unsafe { core::ptr::write_bytes(table, 0, 512) };
+    Ok(table)
 }
 
 /// Map the 2 MiB page behind `pde` with 4 KiB entries and return the new table.
@@ -93,11 +218,16 @@ fn split_huge_page(pde: u64) -> Result<*mut u64, &'static str> {
     Ok(table)
 }
 
-/// Set the USER bit on every 4 KiB page covering `[addr, addr + len)`.
+/// Set the USER bit on every 4 KiB page of `pml4` covering `[addr, addr + len)`.
 ///
 /// Splits 2 MiB pages as needed so that execute and write permissions can be
 /// applied at the granularity the ELF actually asked for.
-pub fn mark_user_pages(addr: u64, len: usize, flags: PageFlags) -> Result<(), &'static str> {
+pub fn mark_user_pages_in(
+    pml4: u64,
+    addr: u64,
+    len: usize,
+    flags: PageFlags,
+) -> Result<(), &'static str> {
     if len == 0 {
         return Ok(());
     }
@@ -108,9 +238,12 @@ pub fn mark_user_pages(addr: u64, len: usize, flags: PageFlags) -> Result<(), &'
         return Err("range outside the identity-mapped window");
     }
 
-    let pml4_phys = read_cr3() & ADDR_MASK;
+    let pml4 = pml4 & ADDR_MASK;
+    if pml4 == 0 {
+        return Err("no page table");
+    }
     // Identity mapping: the physical address is also the virtual address.
-    let pml4 = pml4_phys as *mut u64;
+    let pml4 = pml4 as *mut u64;
 
     let mut page = start;
     while page < end {
@@ -124,7 +257,8 @@ pub fn mark_user_pages(addr: u64, len: usize, flags: PageFlags) -> Result<(), &'
             if pml4e & PRESENT == 0 {
                 return Err("PML4 entry not present");
             }
-            // Propagate USER down the levels so the walk is allowed.
+            // Propagate USER down the levels so the walk is allowed. These
+            // entries belong to this address space alone.
             *pml4.add(pml4_idx) = pml4e | USER;
 
             let pdpt = (pml4e & ADDR_MASK) as *mut u64;
@@ -178,12 +312,12 @@ pub fn mark_user_pages(addr: u64, len: usize, flags: PageFlags) -> Result<(), &'
     Ok(())
 }
 
-/// Drop the USER bit on every 4 KiB page covering `[addr, addr + len)`.
+/// Drop the USER bit on every 4 KiB page of `pml4` covering `[addr, addr + len)`.
 ///
 /// Used by `munmap`: the kernel may still reach the frames, but ring 3 must not
 /// once the run has gone back to the frame allocator and can be handed to
 /// another process.
-pub fn unmark_user_pages(addr: u64, len: usize) -> Result<(), &'static str> {
+pub fn unmark_user_pages_in(pml4: u64, addr: u64, len: usize) -> Result<(), &'static str> {
     if len == 0 {
         return Ok(());
     }
@@ -194,7 +328,11 @@ pub fn unmark_user_pages(addr: u64, len: usize) -> Result<(), &'static str> {
         return Err("range outside the identity-mapped window");
     }
 
-    let pml4 = (read_cr3() & ADDR_MASK) as *mut u64;
+    let pml4 = pml4 & ADDR_MASK;
+    if pml4 == 0 {
+        return Ok(());
+    }
+    let pml4 = pml4 as *mut u64;
 
     let mut page = start;
     while page < end {

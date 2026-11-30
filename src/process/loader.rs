@@ -13,9 +13,9 @@ pub use super::elf_loader::{
 
 /// Per-process user stack window, `(bottom, top)`.
 ///
-/// Every process shares the identity-mapped low window, so each one gets its own
-/// stack slice: a child that execs must not write over the stack its parent is
-/// blocked on.
+/// Every address space identity-maps the low window, but each one sets the user
+/// bit only on its own slice: a child that execs must not write over the stack
+/// its parent is blocked on.
 pub fn stack_window(pid: super::ProcessId) -> (u64, u64) {
     const TOP: u64 = 0x0100_0000;
     const PER_PROCESS: u64 = 0x2_0000;
@@ -50,13 +50,14 @@ pub fn exec_into_process(
     process.address_space.heap_end = VirtAddr::new(heap_top);
     process.address_space.heap_break = VirtAddr::new(heap_bottom);
 
+    let page_table = process.address_space.page_table_frame.start_address.0;
     let loaded = load_executable(image, arch, &process.address_space, argv, envp)?;
 
     // The new image does not inherit the old one's anonymous mappings: their
     // frames have to go back to the allocator, and ring 3 must stop being able
     // to reach them now that the program that owned them is gone.
     let stale = core::mem::take(&mut process.address_space.mmap_regions);
-    super::release_mmap_regions(&stale);
+    super::release_mmap_regions(page_table, &stale);
 
     for segment in &loaded.segments {
         let start = segment.vaddr.0;
@@ -77,7 +78,7 @@ pub fn exec_into_process(
                 segment.mem_size - segment.data.len(),
             );
         }
-        mark_user(start, segment.mem_size, segment.flags)?;
+        mark_user(page_table, start, segment.mem_size, segment.flags)?;
     }
 
     let sp = loaded.stack.user_sp.0;
@@ -89,6 +90,7 @@ pub fn exec_into_process(
         );
     }
     mark_user(
+        page_table,
         bottom,
         (top - bottom) as usize,
         crate::memory::paging::PageFlags::PRESENT
@@ -97,6 +99,7 @@ pub fn exec_into_process(
     )?;
 
     mark_user(
+        page_table,
         heap_bottom,
         (heap_top - heap_bottom) as usize,
         crate::memory::paging::PageFlags::PRESENT
@@ -113,19 +116,29 @@ pub fn exec_into_process(
     Ok((entry, user_sp))
 }
 
+/// Make `[addr, addr + len)` in the process rooted at `page_table` user
+/// accessible with `flags`.
+///
+/// A zero root means there is no per-process table to edit (the host tests
+/// build an `AddressSpace` without a frame allocator), so there is nothing to
+/// mark and nothing to fail.
 pub(crate) fn mark_user(
+    page_table: u64,
     addr: u64,
     len: usize,
     flags: crate::memory::paging::PageFlags,
 ) -> Result<(), ElfLoaderError> {
     #[cfg(target_arch = "x86_64")]
     {
-        crate::x86_64::paging::mark_user_pages(addr, len, flags)
+        if page_table == 0 {
+            return Ok(());
+        }
+        crate::x86_64::paging::mark_user_pages_in(page_table, addr, len, flags)
             .map_err(|_| ElfLoaderError::InvalidProgramHeader)
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = (addr, len, flags);
+        let _ = (page_table, addr, len, flags);
         Err(ElfLoaderError::InvalidProgramHeader)
     }
 }

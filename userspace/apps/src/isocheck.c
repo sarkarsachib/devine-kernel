@@ -1,14 +1,13 @@
 /*
  * Cross-process stack isolation probe.
  *
- * The kernel gives each process its own stack window inside one shared
- * identity-mapped address space. It has no per-process page table: a fork
- * copies the parent's window into the child's window and marks the copy user
- * accessible, and `remove_process` only drops the process from the table, so a
- * window that belonged to a process which has exited stays mapped user
- * read-write for every other process.
+ * Every process has its own page tables and its own stack window. A fork
+ * copies the parent's window into the child's window and marks only that copy
+ * user accessible, in the child's own tables, so a window that belonged to a
+ * process which has exited stays supervisor-only in every other process's
+ * tables.
  *
- * This probe asserts what the kernel does today, not what it should do:
+ * This probe asserts the isolation the page tables are supposed to give:
  *
  *   - a child writes a secret into a slot in its own stack window and hands the
  *     parent the address of that slot through a pipe;
@@ -17,16 +16,15 @@
  *     a direct ring 3 load, then overwrites it with a direct store and reads its
  *     own value back.
  *
- * Both accesses are expected to succeed on this kernel. That is the isolation
- * hole the per-process page tables have to close: after that rewrite the same
- * two accesses must fault, this program must report them denied, and the boot
- * test's `: ok` lines for it must flip to the denied lines.
+ * Both accesses are expected to fault: the slot is user accessible only in the
+ * victim's tables, so the prober's own tables stop it. A probe that succeeds
+ * means the isolation hole is back.
  *
  * The victim exits before the prober runs because this kernel only switches
  * away from a thread when it blocks or exits (the timer interrupt ticks but
  * does not preempt), and `wait` is the only blocking primitive the libc
- * exposes. The hole is the same either way: a window is never unmapped, so a
- * sibling can reach it while the owner is running or after it is gone.
+ * exposes. The check is the same either way: the slot is mapped for its owner
+ * only, so the prober is refused while the owner runs and after it is gone.
  */
 
 #include "../../libc/include/kuser.h"
@@ -46,7 +44,7 @@ struct note {
     unsigned long value;
 };
 
-static int denied;
+static int failures;
 
 static size_t slen(const char *s) {
     size_t n = 0;
@@ -60,13 +58,13 @@ static void say(const char *s) {
     write(1, s, slen(s));
 }
 
-/* `allowed` means the access reached the other process's window. */
-static void report(const char *what, int allowed) {
+/* `passed` is true when the probe saw what isolation requires. */
+static void report(const char *what, int passed) {
     say("isocheck: ");
     say(what);
-    say(allowed ? ": ok\n" : ": FAILED\n");
-    if (!allowed) {
-        denied++;
+    say(passed ? ": ok\n" : ": FAILED\n");
+    if (!passed) {
+        failures++;
     }
 }
 
@@ -92,9 +90,9 @@ static int overwrite_other_stack(unsigned long addr) {
     return *p == OVERWRITE ? 0 : 1;
 }
 
-/* Run one access in a fresh process, so a fault kills only the prober; the
- * parent then reports whether the access was allowed to cross into the other
- * process's window. */
+/* Run one access in a fresh process, so the fault kills only the prober; the
+ * parent then reports whether the access was refused. A prober that exits
+ * normally reached the other process's window, which is the isolation hole. */
 static void run_probe(const char *what, unsigned long addr,
                       int (*access)(unsigned long)) {
     int pid = fork();
@@ -108,7 +106,7 @@ static void run_probe(const char *what, unsigned long addr,
 
     int status = 0;
     int got = waitpid(pid, &status);
-    report(what, got == pid && WIFEXITED(status) && EXIT_CODE(status) == 0);
+    report(what, got == pid && !WIFEXITED(status));
 }
 
 int main(void) {
@@ -147,11 +145,11 @@ int main(void) {
     run_probe("an unrelated process overwrites another process's stack",
               note.addr, overwrite_other_stack);
 
-    if (denied == 0) {
-        say("isocheck: isolation hole present: both cross-process accesses succeeded\n");
-        return 0;
+    if (failures != 0) {
+        say("isocheck: isolation hole present: a cross-process access was allowed\n");
+        return 1;
     }
 
-    say("isocheck: isolation hole closed: a cross-process access was denied\n");
-    return 1;
+    say("isocheck: isolation hole closed: both cross-process accesses were denied\n");
+    return 0;
 }

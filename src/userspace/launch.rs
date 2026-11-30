@@ -1,9 +1,10 @@
 //! Entering ring 3 / EL0.
 //!
-//! The boot page tables identity-map the first 4 GiB, so an image is copied
+//! Every address space identity-maps the first 4 GiB, so an image is copied
 //! straight into its linked virtual addresses and the same addresses are valid
-//! in the page tables. Only the pages the ELF asked for are marked user
-//! accessible; everything else stays kernel-only.
+//! in the new process's own tables. Only the pages the ELF asked for are marked
+//! user accessible there; everything else stays kernel-only. The returned
+//! `UserEntry` carries the PML4 so the caller can load it before entering.
 
 use crate::memory::VirtAddr;
 use crate::process::loader::{self, TargetArch};
@@ -11,6 +12,8 @@ use crate::process::loader::{self, TargetArch};
 pub struct UserEntry {
     pub entry: u64,
     pub stack: u64,
+    /// Physical address of the init process's PML4.
+    pub page_table: u64,
 }
 
 /// Load `image` as the init process and adopt its first thread.
@@ -27,9 +30,9 @@ pub fn prepare(image: &[u8]) -> Result<UserEntry, &'static str> {
             | crate::security::CAP_VM_MANAGE,
     );
     let fds = crate::process::FileDescriptorTable::new();
-    let frame = crate::memory::frame_allocator::Frame {
-        start_address: crate::memory::PhysAddr(0),
-    };
+    let frame =
+        crate::process::new_page_table_frame().ok_or("cannot allocate the init page table")?;
+    let page_table = frame.start_address.0;
 
     let pid = crate::process::create_process(
         alloc::string::String::from("init"),
@@ -60,5 +63,6 @@ pub fn prepare(image: &[u8]) -> Result<UserEntry, &'static str> {
     Ok(UserEntry {
         entry: entry.0,
         stack: sp.0,
+        page_table,
     })
 }

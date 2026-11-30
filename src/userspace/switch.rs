@@ -1,7 +1,9 @@
 //! Cooperative switching between ring-3 threads.
 //!
-//! There is one address space and one CPU, so a thread gives up the CPU only
-//! when it blocks or exits. The blocked thread's ring-3 context is stored in its
+//! There is one CPU, so a thread gives up the CPU only when it blocks or exits.
+//! Each thread runs in its process's own address space, so `enter` loads that
+//! process's PML4 into CR3 before restoring the ring-3 context. The blocked
+//! thread's ring-3 context is stored in its
 //! `Thread`, with `rip` pointing back at the `syscall` instruction, so resuming
 //! it simply replays the syscall (and that time it finds what it was waiting
 //! for). Exiting threads are dropped and the next runnable thread is entered.
@@ -55,13 +57,23 @@ fn pick_next(exclude: Option<ThreadId>) -> Option<ThreadId> {
 }
 
 fn enter(tid: ThreadId) -> ! {
-    let ctx = {
+    let (ctx, process_id) = {
         let threads = THREAD_TABLE.lock();
         match threads.get_thread(tid) {
-            Some(t) => t.context,
+            Some(t) => (t.context, t.process_id),
             None => halt(b"kernel: picked a missing thread\n"),
         }
     };
+    // The stored rip and rsp only mean anything in the thread's own address
+    // space, so load it before restoring them.
+    let page_table = {
+        let table = crate::process::PROCESS_TABLE.lock();
+        table
+            .get_process(process_id)
+            .map(|process| process.address_space.page_table_frame.start_address.0)
+            .unwrap_or(0)
+    };
+    crate::process::activate_page_table(page_table);
     thread::set_thread_state(tid, ThreadState::Running);
     scheduler::set_current_thread(tid);
     unsafe {

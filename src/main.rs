@@ -485,6 +485,9 @@ fn start_userspace() -> ! {
 
     unsafe {
         entry::init();
+        // From here on ring 3 runs in the init process's own tables: only its
+        // own segments and windows are user accessible.
+        kernel::process::activate_page_table(user.page_table);
         entry::enter_user(user.entry, user.stack);
     }
 }

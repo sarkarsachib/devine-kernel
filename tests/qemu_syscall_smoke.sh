@@ -253,15 +253,14 @@ assert_line "faultcheck: all ring 3 faults contained" "every ring 3 fault being 
 # Cross-process stack isolation. `isocheck` forks a child that writes a secret
 # into its own stack window, then has a sibling -- a different process with its
 # own window -- read and overwrite that same address with direct ring 3
-# accesses. One shared identity map and no per-process page tables means both
-# accesses succeed, so this asserts the hole as it exists today: these `: ok`
-# lines are today's behaviour, and the page-table rewrite must flip them to the
-# denied lines. Nothing earlier in this test reaches across processes, so
-# reaching the summary proves the prober really ran.
+# accesses. The victim's slot is user accessible only in the victim's tables,
+# so both accesses must fault and each prober reports `: ok`. Nothing earlier in
+# this test reaches across processes, so reaching the summary proves the prober
+# really ran.
 send_line "isocheck"
-assert_line "isocheck: an unrelated process reads another process's stack: ok" "an unrelated process reading another process's stack (isolation hole)"
-assert_line "isocheck: an unrelated process overwrites another process's stack: ok" "an unrelated process overwriting another process's stack (isolation hole)"
-assert_line "isocheck: isolation hole present: both cross-process accesses succeeded" "the isolation hole being present before the page-table rewrite"
+assert_line "isocheck: an unrelated process reads another process's stack: ok" "an unrelated process being denied a read of another process's stack"
+assert_line "isocheck: an unrelated process overwrites another process's stack: ok" "an unrelated process being denied a write to another process's stack"
+assert_line "isocheck: isolation hole closed: both cross-process accesses were denied" "both cross-process accesses being denied"
 
 # Every external command forks and execs, and its syscalls must not leave a
 # copy of the process behind: a per-command leak of the loaded image exhausted
