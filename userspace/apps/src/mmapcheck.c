@@ -14,7 +14,11 @@
  *     and revoking the trimmed page;
  *   - a second munmap of an already freed range is refused with EINVAL;
  *   - a revoked page is still tracked, so the range check accepts it and a
- *     syscall copy through it faults and is recovered by the user-copy fixup.
+ *     syscall copy through it faults and is recovered by the user-copy fixup;
+ *   - a mmap/munmap loop, and a mixed-size arena unmapped out of order, keep
+ *     working without draining the allocator: munmapped frames stay reserved to
+ *     the process and the next mmap takes them back, merging touching runs so a
+ *     hole handed back in pieces is one run again.
  *
  * Writes here always go through a syscall, never a direct store: ring 3 has
  * no page-fault handler on the kernel side, so a stray store into an unmapped
@@ -31,6 +35,10 @@
 extern int errno;
 
 #define PAGE 4096UL
+
+/* Pages in the arena case 8 carves up, so a whole-arena request is larger than
+ * any single piece the round left behind. */
+#define ARENA_PAGES 512
 
 /* Well above the kernel image and the per-process windows, and inside the
  * 256 MiB the boot test hands QEMU. */
@@ -162,6 +170,62 @@ int main(void) {
         }
     }
     result("mmap/munmap loop reuses frames", ok);
+
+    /* 8. Reuse has to survive mixed sizes unmapped out of order. One arena is
+     * carved into ten differently sized mappings, front to back, then unmapped
+     * from the last slot down: every unmap leaves its hole next to a revoked
+     * piece, so the arena is handed back as ten revoked runs. Asking for the
+     * whole arena with MAP_FIXED can only succeed if those runs were merged
+     * into one record again -- no single piece is large enough, and a request
+     * over the hole would otherwise be refused as an overlap. The sizes rotate
+     * each round, so the pieces one round leaves never line up with the next
+     * round's requests. 48 rounds of 2 MiB is 96 MiB of mapping on a 256 MiB
+     * machine, so a round that fell back to the allocator would run it out. */
+    static const size_t mixed[10] = {20, 48, 80, 32, 112, 64, 56, 24, 40, 36};
+    unsigned char *arena = mmap(NULL, ARENA_PAGES * PAGE, PROT_READ | PROT_WRITE,
+                                MAP_ANONYMOUS, -1, 0);
+    ok = arena != (void *)-1;
+    if (ok) {
+        ok = munmap(arena, ARENA_PAGES * PAGE) == 0;
+    }
+    for (int round = 0; round < 48 && ok; round++) {
+        unsigned char *slot[10];
+        size_t slot_pages[10];
+        size_t offset = 0;
+        for (int i = 0; i < 10 && ok; i++) {
+            size_t pages = mixed[(i + round) % 10];
+            unsigned char *want = arena + offset * PAGE;
+            unsigned char *run = mmap(want, pages * PAGE,
+                                      PROT_READ | PROT_WRITE,
+                                      MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+            ok = run == want;
+            if (ok) {
+                run[0] = (unsigned char)(round + i);
+                run[pages * PAGE - 1] = (unsigned char)(round ^ i);
+                ok = run[0] == (unsigned char)(round + i) &&
+                     run[pages * PAGE - 1] == (unsigned char)(round ^ i);
+            }
+            slot[i] = run;
+            slot_pages[i] = pages;
+            offset += pages;
+        }
+        /* Out of order: the highest slot first. */
+        for (int i = 9; i >= 0 && ok; i--) {
+            ok = munmap(slot[i], slot_pages[i] * PAGE) == 0;
+        }
+        /* The pieces have to be one run again for this to land. */
+        unsigned char *whole = mmap(arena, ARENA_PAGES * PAGE,
+                                    PROT_READ | PROT_WRITE,
+                                    MAP_FIXED | MAP_ANONYMOUS, -1, 0);
+        ok = ok && whole == arena;
+        if (ok) {
+            whole[0] = 0x33;
+            whole[ARENA_PAGES * PAGE - 1] = 0xcc;
+            ok = whole[0] == 0x33 && whole[ARENA_PAGES * PAGE - 1] == 0xcc;
+            ok = ok && munmap(arena, ARENA_PAGES * PAGE) == 0;
+        }
+    }
+    result("mixed sizes unmapped out of order coalesce into one run", ok);
 
     if (failures == 0) {
         say("mmapcheck: all mmap edges behaved\n");

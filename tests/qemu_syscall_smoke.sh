@@ -263,6 +263,7 @@ assert_line "mmapcheck: partial munmap trims the front page: ok" "partial munmap
 assert_line "mmapcheck: double munmap (EINVAL): ok" "a double munmap being refused"
 assert_line "mmapcheck: revoked pages fault syscall copies (EFAULT): ok" "a syscall copy through a munmapped page reaching the fixup"
 assert_line "mmapcheck: mmap/munmap loop reuses frames: ok" "a mmap/munmap loop reusing the frames munmap kept reserved"
+assert_line "mmapcheck: mixed sizes unmapped out of order coalesce into one run: ok" "a fragmented revoked arena being merged back into one reusable run"
 # The boot self-test already produces one fixup line per side, so a second one
 # can only come from a real syscall whose copy hit a revoked page: the range
 # check passed and the fault, not the check, stopped the copy.

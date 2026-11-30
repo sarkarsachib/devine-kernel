@@ -1042,6 +1042,10 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
                     });
                 }
             }
+            // Revoking a range between two revoked ranges leaves three records
+            // where the process holds one hole: merge them so the next mmap can
+            // take the whole range back instead of one piece of it.
+            coalesce_revoked_runs(&mut process.address_space.mmap_regions);
         }
     }
 
@@ -1055,19 +1059,6 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
     Ok(0)
 }
 
-/// Hand back a revoked run of this process's frames, if one is long enough.
-///
-/// `munmap` cannot return the frames to the allocator: the page table entries it
-/// made not present stay in this address space, so a frame reused elsewhere
-/// would be written through a leaf that is not present, and ring 0 has no user
-/// copy to fix that up. The frames stay reserved to this process and the next
-/// `mmap` gets them from here, which is what keeps a mmap/munmap loop from
-/// draining the allocator.
-///
-/// With `at` set the run has to start at that address (`MAP_FIXED`); otherwise
-/// the first long enough run is used. The consumed part of the record is
-/// removed, or shrunk when the run is longer than the request, and the caller
-/// pushes the live record for the new mapping.
 /// Undo a mapping that failed after its frames had been picked.
 ///
 /// A run taken back from `munmap` is not free memory: its frames are still
@@ -1092,12 +1083,69 @@ fn discard_mapping(
                 writable: false,
                 revoked: true,
             });
+            coalesce_revoked_runs(&mut process.address_space.mmap_regions);
         }
     } else {
         deallocate_frames(PhysAddr(start), count);
     }
 }
 
+/// Merge revoked runs that touch into one record.
+///
+/// Unmapping a pair of mappings in reverse order, or revoking the middle of a
+/// range, leaves several revoked records where the process holds one hole. The
+/// reuse path looks for a single record covering the request, so a hole split
+/// into pieces would be missed and the next `mmap` would ask the allocator for
+/// frames this process is already holding.
+///
+/// Only records with the same permissions merge. A revoked record is still
+/// consulted by the range check, which refuses a write copy into a record that
+/// was mapped read-only before it is allowed to reach the page fault the fixup
+/// recovers; merging a read-only piece into a writable one would lose that.
+fn coalesce_revoked_runs(regions: &mut Vec<process::MmapRegion>) {
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'search: for a in 0..regions.len() {
+            if !regions[a].revoked {
+                continue;
+            }
+            for b in (a + 1)..regions.len() {
+                if !regions[b].revoked || regions[b].writable != regions[a].writable {
+                    continue;
+                }
+                let (first, second) = if regions[a].start < regions[b].start {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if regions[first].end() != regions[second].start {
+                    continue;
+                }
+                regions[first].len += regions[second].len;
+                regions.remove(second);
+                merged = true;
+                break 'search;
+            }
+        }
+    }
+}
+
+/// Hand back a revoked run of this process's frames, if one is long enough.
+///
+/// `munmap` cannot return the frames to the allocator: the page table entries it
+/// made not present stay in this address space, so a frame reused elsewhere
+/// would be written through a leaf that is not present, and ring 0 has no user
+/// copy to fix that up. The frames stay reserved to this process and the next
+/// `mmap` gets them from here, which is what keeps a mmap/munmap loop from
+/// draining the allocator. Touching runs are merged by `coalesce_revoked_runs`
+/// afterwards, so a hole that was unmapped in pieces is one run again.
+///
+/// With `at` set the run has to cover that address (`MAP_FIXED`); otherwise the
+/// front of the first long enough run is used. The part that is taken is cut out
+/// of the record, which becomes no record, one shorter run, or the two remainders
+/// when the request came from the middle. The caller pushes the live record for
+/// the new mapping.
 fn reuse_revoked_run(
     pid: ProcessId,
     at: Option<u64>,
@@ -1106,10 +1154,17 @@ fn reuse_revoked_run(
     let mut table = process::PROCESS_TABLE.lock();
     let process = table.get_process_mut(pid).ok_or(Errno::ESRCH)?;
     let regions = &mut process.address_space.mmap_regions;
+
     let index = match at {
-        Some(addr) => regions
-            .iter()
-            .position(|region| region.revoked && region.start == addr && region.len >= len),
+        // A `MAP_FIXED` request can land anywhere in a run that was merged back
+        // together, not only at its base: the whole hole is this process's own
+        // memory, so a request in the middle takes that piece and leaves the
+        // rest of the hole revoked on either side.
+        Some(addr) => regions.iter().position(|region| {
+            region.revoked && region.start <= addr && region.end() >= addr + len as u64
+        }),
+        // Without a fixed address only the length matters, and the front of the
+        // first long enough run is taken.
         None => regions
             .iter()
             .position(|region| region.revoked && region.len >= len),
@@ -1119,18 +1174,30 @@ fn reuse_revoked_run(
         None => return Ok(None),
     };
 
-    let region = regions[index];
-    if region.len == len {
-        regions.remove(index);
-    } else {
-        regions[index] = process::MmapRegion {
-            start: region.start + len as u64,
-            len: region.len - len,
+    let region = regions.remove(index);
+    let start = match at {
+        Some(addr) => addr,
+        None => region.start,
+    };
+    let end = start + len as u64;
+    if region.start < start {
+        regions.push(process::MmapRegion {
+            start: region.start,
+            len: (start - region.start) as usize,
             writable: region.writable,
             revoked: true,
-        };
+        });
     }
-    Ok(Some(region.start))
+    if region.end() > end {
+        regions.push(process::MmapRegion {
+            start: end,
+            len: (region.end() - end) as usize,
+            writable: region.writable,
+            revoked: true,
+        });
+    }
+    coalesce_revoked_runs(regions);
+    Ok(Some(start))
 }
 
 fn overlaps_mmap_region(pid: ProcessId, start: u64, len: usize) -> Result<bool, Errno> {
