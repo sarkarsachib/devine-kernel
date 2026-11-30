@@ -20,11 +20,20 @@
  * victim's tables, so the prober's own tables stop it. A probe that succeeds
  * means the isolation hole is back.
  *
- * The victim exits before the prober runs because this kernel only switches
- * away from a thread when it blocks or exits (the timer interrupt ticks but
- * does not preempt), and `wait` is the only blocking primitive the libc
- * exposes. The check is the same either way: the slot is mapped for its owner
- * only, so the prober is refused while the owner runs and after it is gone.
+ * The same window is probed a second way, through a syscall. A forked child
+ * still has its parent as `process.parent`, and the kernel copies user buffers
+ * in ring 0, where the USER bit on a page table entry is not enforced. So the
+ * child hands the kernel its parent's slot address and asks it to copy those
+ * bytes into a pipe (`write`) and to copy pipe bytes back into them (`read`).
+ * The address arrives over a pipe *after* the fork, so the fork's stack
+ * retargeting never rewrites it, and the slot itself is never named by the
+ * child's own code. Both calls are expected to be refused.
+ *
+ * The direct probes run after the victim exits because this kernel only switches
+ * away from a thread when it blocks or exits (the timer interrupt ticks but does
+ * not preempt), and `wait` is the only blocking primitive the libc exposes. The
+ * check is the same either way: the slot is mapped for its owner only, so the
+ * prober is refused while the owner runs and after it is gone.
  */
 
 #include "../../libc/include/kuser.h"
@@ -109,6 +118,77 @@ static void run_probe(const char *what, unsigned long addr,
     report(what, got == pid && !WIFEXITED(status));
 }
 
+/* Syscall path. The parent owns the slot; a forked child asks the kernel to
+ * copy out of it and into it. `read_hole` is set when the kernel really handed
+ * the parent's secret to the child, `write_hole` when the kernel really wrote
+ * the child's bytes into the parent's slot. */
+static void run_syscall_probe(int *read_hole, int *write_hole) {
+    int addr_pipe[2];
+    int out_pipe[2];
+    int in_pipe[2];
+
+    *read_hole = 0;
+    *write_hole = 0;
+    if (pipe(addr_pipe) < 0 || pipe(out_pipe) < 0 || pipe(in_pipe) < 0) {
+        return;
+    }
+
+    volatile unsigned long slot = SECRET;
+    unsigned long overwrite = OVERWRITE;
+    *read_hole = 0;
+
+    /* Pre-fill the pipe the child reads from so its `read` never waits, and
+     * close nothing: the child inherits all three pipes. */
+    if (write(in_pipe[1], &overwrite, sizeof overwrite) !=
+        (long)sizeof overwrite) {
+        return;
+    }
+
+    unsigned long slot_addr = (unsigned long)&slot;
+    int pid = fork();
+    if (pid < 0) {
+        return;
+    }
+    if (pid == 0) {
+        unsigned long target = 0;
+        unsigned char refused = 1;
+
+        if (read(addr_pipe[0], &target, sizeof target) !=
+            (long)sizeof target) {
+            exit(2);
+        }
+        /* Ring 0 copies the parent's slot into the pipe on our behalf. */
+        if (write(out_pipe[1], (const void *)target, sizeof target) ==
+            (long)sizeof target) {
+            refused = 0;
+        }
+        /* Always leave a marker so the parent's read never blocks. */
+        write(out_pipe[1], &refused, 1);
+        /* Ring 0 copies pipe bytes into the parent's slot on our behalf. */
+        read(in_pipe[0], (void *)target, sizeof target);
+        exit(0);
+    }
+
+    /* Published after the fork: the fork's stack copy cannot rewrite it. */
+    write(addr_pipe[1], &slot_addr, sizeof slot_addr);
+
+    int status = 0;
+    waitpid(pid, &status);
+
+    unsigned char buf[sizeof(unsigned long) + 1];
+    long n = read(out_pipe[0], buf, sizeof buf);
+    unsigned long copied = 0;
+    if (n >= (long)sizeof copied) {
+        for (unsigned i = 0; i < sizeof copied; i++) {
+            copied |= (unsigned long)buf[i] << (8 * i);
+        }
+    }
+    /* Only a full copy whose word is the secret proves the kernel read the
+     * parent's stack; a single marker byte means the call was refused. */
+    *read_hole = n == (long)sizeof buf && copied == SECRET;
+    *write_hole = slot != SECRET;
+}
+
 int main(void) {
     int fds[2];
     if (pipe(fds) < 0) {
@@ -145,11 +225,19 @@ int main(void) {
     run_probe("an unrelated process overwrites another process's stack",
               note.addr, overwrite_other_stack);
 
+    int syscall_read_hole = 0;
+    int syscall_write_hole = 0;
+    run_syscall_probe(&syscall_read_hole, &syscall_write_hole);
+    report("a forked child reads its parent's stack through a syscall",
+           !syscall_read_hole);
+    report("a forked child overwrites its parent's stack through a syscall",
+           !syscall_write_hole);
+
     if (failures != 0) {
         say("isocheck: isolation hole present: a cross-process access was allowed\n");
         return 1;
     }
 
-    say("isocheck: isolation hole closed: both cross-process accesses were denied\n");
+    say("isocheck: isolation hole closed: every cross-process access was denied\n");
     return 0;
 }

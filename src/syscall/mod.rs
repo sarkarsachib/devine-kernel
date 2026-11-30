@@ -726,8 +726,8 @@ fn retarget_copied_stack(
 /// is moved by the window delta, so it names the same byte of the child's copy.
 ///
 /// Pointer *values stored in the copied stack* (argv arrays and locals built
-/// before the fork) cannot be fixed without guessing which words are pointers.
-/// They still rely on the parent-window allowance in `validate_user_range`.
+/// before the fork) are moved by `retarget_copied_stack`, which treats every
+/// word of the live part of the window as a candidate pointer.
 /// The complete fix is for the child to keep the parent's virtual addresses
 /// with copy-on-write pages, which this kernel does not have yet.
 #[cfg(target_arch = "x86_64")]
@@ -1454,18 +1454,14 @@ fn validate_user_range(ptr: usize, len: usize, write: bool) -> Result<(), Errno>
         }
     }
 
-    // A forked child continues on a duplicate of its parent's stack, so locals
-    // and arguments it computed before the fork still address the parent's
-    // window. Accept that window for as long as the parent exists; the fork
-    // copy keeps the parent's own stack private, so this does not let one
-    // process reach an unrelated process's memory.
-    if let Some(parent) = process.parent {
-        let (parent_bottom, parent_top) = loader::stack_window(parent);
-        if start >= parent_bottom && end <= parent_top {
-            return Ok(());
-        }
-    }
-
+    // A forked child used to be allowed to name its parent's stack window,
+    // because inherited locals and arguments still addressed it after fork.
+    // `fork_stack_window` now copies the parent's window and retargets the
+    // inherited words (`retarget_copied_stack`, `rebase_fork_registers`), so
+    // nothing legitimate points at the parent's window any more. This handler
+    // runs in ring 0, where the USER bit is not enforced, so accepting the
+    // parent's window here let a child read and overwrite its parent's stack
+    // through `write`/`read` even though a direct ring 3 access faulted.
     Err(Errno::EFAULT)
 }
 

@@ -254,13 +254,19 @@ assert_line "faultcheck: all ring 3 faults contained" "every ring 3 fault being 
 # into its own stack window, then has a sibling -- a different process with its
 # own window -- read and overwrite that same address with direct ring 3
 # accesses. The victim's slot is user accessible only in the victim's tables,
-# so both accesses must fault and each prober reports `: ok`. Nothing earlier in
-# this test reaches across processes, so reaching the summary proves the prober
-# really ran.
+# so both accesses must fault and each prober reports `: ok`. It then forks a
+# child that hands the kernel its parent's slot address over a pipe -- after the
+# fork, so the stack copy cannot rewrite it -- and asks the kernel to copy those
+# bytes out through `write` and back in through `read`. The handler runs in ring
+# 0, so those two calls are refused only if `validate_user_range` rejects the
+# parent's window. Nothing earlier in this test reaches across processes, so
+# reaching the summary proves the prober really ran.
 send_line "isocheck"
 assert_line "isocheck: an unrelated process reads another process's stack: ok" "an unrelated process being denied a read of another process's stack"
 assert_line "isocheck: an unrelated process overwrites another process's stack: ok" "an unrelated process being denied a write to another process's stack"
-assert_line "isocheck: isolation hole closed: both cross-process accesses were denied" "both cross-process accesses being denied"
+assert_line "isocheck: a forked child reads its parent's stack through a syscall: ok" "a forked child being denied a syscall read of its parent's stack"
+assert_line "isocheck: a forked child overwrites its parent's stack through a syscall: ok" "a forked child being denied a syscall write to its parent's stack"
+assert_line "isocheck: isolation hole closed: every cross-process access was denied" "every cross-process access being denied"
 
 # Every external command forks and execs, and its syscalls must not leave a
 # copy of the process behind: a per-command leak of the loaded image exhausted
