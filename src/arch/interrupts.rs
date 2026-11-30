@@ -237,16 +237,21 @@ exception_common:
     push r9
     push r10
     push r11
+    // rbp is callee saved: the interrupted code may be holding live data in it
+    // (a Rust frame using rbp as a general register) and the fixup path below
+    // returns to that code, so it has to come back unchanged.
+    push rbp
 
     mov rbp, rsp
-    lea rdi, [rsp + 72]             // &ExceptionFrame
+    lea rdi, [rsp + 80]             // &ExceptionFrame (ten saved registers)
     and rsp, -16                    // the call needs 16-byte alignment
     call exception_dispatch
     mov rsp, rbp
 
     test rax, rax                   // zero: no fixup, the handler went away
     jz .Lno_fixup
-    mov [rsp + 88], rax             // frame.instruction_pointer
+    mov [rsp + 96], rax             // frame.instruction_pointer
+    pop rbp
     pop r11
     pop r10
     pop r9
@@ -326,6 +331,17 @@ pub extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> u64 {
         // A copy that faulted is not a kernel bug: the stub recorded where to
         // resume, so hand that back and let it return EFAULT.
         if let Some(fixup) = crate::syscall::usercopy::fixup_for(frame.instruction_pointer) {
+            // Make the recovery observable: this is the path a syscall takes
+            // when it copies through a page `munmap` revoked -- the range is
+            // still tracked, so the range check let it through, and the copy
+            // faults on a page table entry that is no longer present.
+            let side = crate::syscall::usercopy::fixup_side(frame.instruction_pointer)
+                .unwrap_or("user");
+            let mut console = crate::drivers::serial::CONSOLE.lock();
+            console.send_buffer(b"usercopy: fixup recovered a ring 0 fault on the ");
+            console.send_buffer(side.as_bytes());
+            console.send_buffer(b" page\n");
+            drop(console);
             return fixup;
         }
         match vector {

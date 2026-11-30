@@ -920,15 +920,6 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
         return Err(Errno::ENOMEM);
     }
 
-    // The frames may still hold another process's data: a fresh mapping reads
-    // as zeroes. The range can overlap one already user marked in this
-    // process's tables, so the clear runs in an explicit SMAP window.
-    usercopy::allow_user_access();
-    unsafe {
-        core::ptr::write_bytes(start as *mut u8, 0, len);
-    }
-    usercopy::forbid_user_access();
-
     let mut page_flags = PageFlags::PRESENT | PageFlags::USER_ACCESSIBLE;
     if prot & PROT_WRITE != 0 {
         page_flags |= PageFlags::WRITABLE;
@@ -936,10 +927,23 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
     if prot & PROT_EXEC == 0 {
         page_flags |= PageFlags::NO_EXECUTE;
     }
+    // The mapping is made present before the clear: a `munmap` leaves its page
+    // table entries not present while the range stays tracked, and the
+    // allocator can hand those frames back here. Clearing through a leaf that
+    // is not present would fault in ring 0 with no user copy to fix up.
     if loader::mark_user(page_table, start, len, page_flags).is_err() {
         deallocate_frames(PhysAddr(start), count);
         return Err(Errno::ENOMEM);
     }
+
+    // The frames may still hold another process's data: a fresh mapping reads
+    // as zeroes. The range is user accessible, so the clear runs in an explicit
+    // SMAP window.
+    usercopy::allow_user_access();
+    unsafe {
+        core::ptr::write_bytes(start as *mut u8, 0, len);
+    }
+    usercopy::forbid_user_access();
 
     let mut table = process::PROCESS_TABLE.lock();
     match table.get_process_mut(pid) {
@@ -947,6 +951,7 @@ fn sys_mmap(args: SyscallArgs) -> SyscallResult {
             start,
             len,
             writable: prot & PROT_WRITE != 0,
+            revoked: false,
         }),
         None => {
             drop(table);
@@ -974,7 +979,7 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
             .address_space
             .mmap_regions
             .iter()
-            .any(|region| region.start == addr && region.len >= len);
+            .any(|region| !region.revoked && region.start == addr && region.len >= len);
         (tracked, process.address_space.page_table_frame.start_address.0)
     };
     // Only unmaps that start at a tracked mapping's base are supported; the
@@ -992,22 +997,41 @@ fn sys_munmap(args: SyscallArgs) -> SyscallResult {
                 .address_space
                 .mmap_regions
                 .iter()
-                .position(|region| region.start == addr && region.len >= len)
+                .position(|region| !region.revoked && region.start == addr && region.len >= len)
             {
-                if process.address_space.mmap_regions[index].len == len {
-                    process.address_space.mmap_regions.remove(index);
+                let region = process.address_space.mmap_regions[index];
+                if region.len == len {
+                    // Keep the record but mark it revoked: the range stays
+                    // listed so the range check still lets a syscall through to
+                    // the copy, and the copy then faults on the page table
+                    // entries `unmap_user_pages` just made not present.
+                    process.address_space.mmap_regions[index].revoked = true;
                 } else {
-                    // The tail stays tracked so a later munmap of it is still
-                    // checked against frames that really exist.
-                    let region = &mut process.address_space.mmap_regions[index];
-                    region.start += len as u64;
-                    region.len -= len;
+                    // The front is revoked; the tail stays live so a later
+                    // munmap of it is still checked against frames that really
+                    // exist.
+                    process.address_space.mmap_regions[index] = process::MmapRegion {
+                        start: region.start,
+                        len,
+                        writable: region.writable,
+                        revoked: true,
+                    };
+                    process.address_space.mmap_regions.push(process::MmapRegion {
+                        start: region.start + len as u64,
+                        len: region.len - len,
+                        writable: region.writable,
+                        revoked: false,
+                    });
                 }
             }
         }
     }
 
-    deallocate_frames(PhysAddr(addr), len / PAGE_SIZE);
+    // The frames stay reserved until the process is gone: `release_mmap_regions`
+    // frees revoked runs just like live ones at exit or exec. Handing them back
+    // here would let the next `mmap` pick them up while this address space still
+    // has entries for those addresses, and the ring 0 zeroing of a reused frame
+    // would fault on a page with no user copy around it to fix up.
     Ok(0)
 }
 
@@ -1024,12 +1048,17 @@ fn overlaps_mmap_region(pid: ProcessId, start: u64, len: usize) -> Result<bool, 
 
 /// Revoke ring 3's access to `[addr, addr + len)` in `page_table`.
 ///
+/// The entries are made not present, not merely supervisor-only: a syscall
+/// given an address in this range passes the range check (the mapping stays
+/// recorded) and then faults inside its user copy, which is what the fixup
+/// recovers. A present supervisor-only entry would have let the copy succeed.
+///
 /// Only x86_64 has per-process tables this edits; on aarch64 `mark_user` never
 /// succeeds, so there is never a mapping to revoke.
 fn unmap_user_pages(page_table: u64, addr: u64, len: usize) -> Result<(), Errno> {
     #[cfg(target_arch = "x86_64")]
     {
-        crate::x86_64::paging::unmark_user_pages_in(page_table, addr, len)
+        crate::x86_64::paging::revoke_user_pages_in(page_table, addr, len)
             .map_err(|_| Errno::EINVAL)
     }
     #[cfg(not(target_arch = "x86_64"))]

@@ -288,7 +288,10 @@ pub fn mark_user_pages_in(
             }
 
             let pt = (pde & ADDR_MASK) as *mut u64;
-            let mut entry = *pt.add(pt_idx) | USER;
+            // PRESENT is set here, not inherited: `munmap` clears it while the
+            // range stays tracked, so the frames of a revoked mapping can come
+            // back through the allocator with their leaf still not present.
+            let mut entry = *pt.add(pt_idx) | USER | PRESENT;
             // Writability is decided by the caller, not inherited from a
             // previous mapping of the same frames: a run returned by `munmap`
             // can be handed out again read-only.
@@ -314,10 +317,33 @@ pub fn mark_user_pages_in(
 
 /// Drop the USER bit on every 4 KiB page of `pml4` covering `[addr, addr + len)`.
 ///
-/// Used by `munmap`: the kernel may still reach the frames, but ring 3 must not
-/// once the run has gone back to the frame allocator and can be handed to
-/// another process.
+/// Used when a mapping's frames go back to the allocator (process exit, image
+/// replacement): ring 0 still reaches those frames through the identity map, so
+/// the leaf has to stay present, but ring 3 must not.
 pub fn unmark_user_pages_in(pml4: u64, addr: u64, len: usize) -> Result<(), &'static str> {
+    clear_user_pages(pml4, addr, len, false)
+}
+
+/// Drop the PRESENT and USER bits on every 4 KiB page of `pml4` covering
+/// `[addr, addr + len)`.
+///
+/// Used by `munmap`. Clearing USER alone leaves the frames reachable from ring
+/// 0, so a syscall handed a revoked address would copy through it as if it were
+/// still mapped; clearing PRESENT makes that copy fault instead. The range
+/// stays recorded in the process's mapping list, so `validate_user_range` still
+/// accepts the address and the fault is the one the user-copy fixup recovers.
+/// The frames stay reserved while the process lives, so a leaf that is not
+/// present in the live address space is never handed to another owner.
+pub fn revoke_user_pages_in(pml4: u64, addr: u64, len: usize) -> Result<(), &'static str> {
+    clear_user_pages(pml4, addr, len, true)
+}
+
+fn clear_user_pages(
+    pml4: u64,
+    addr: u64,
+    len: usize,
+    drop_present: bool,
+) -> Result<(), &'static str> {
     if len == 0 {
         return Ok(());
     }
@@ -363,7 +389,15 @@ pub fn unmark_user_pages_in(pml4: u64, addr: u64, len: usize) -> Result<(), &'st
             let pt = (pde & ADDR_MASK) as *mut u64;
             let entry = *pt.add(pt_idx);
             if entry & PRESENT != 0 {
-                *pt.add(pt_idx) = (entry & !(USER | WRITABLE)) | NO_EXECUTE;
+                // PRESENT goes with USER on a revoke: a not-present entry
+                // faults in ring 0 too, which is what lets a validated copy
+                // reach its fixup.
+                let keep = if drop_present {
+                    !(PRESENT | USER | WRITABLE)
+                } else {
+                    !(USER | WRITABLE)
+                };
+                *pt.add(pt_idx) = (entry & keep) | NO_EXECUTE;
             }
         }
 

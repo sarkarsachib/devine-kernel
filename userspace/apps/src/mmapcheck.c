@@ -12,7 +12,9 @@
  *   - the kernel refuses to write into a PROT_READ mapping (EFAULT);
  *   - a partial munmap trims the front of a mapping, leaving the tail usable
  *     and revoking the trimmed page;
- *   - a second munmap of an already freed range is refused with EINVAL.
+ *   - a second munmap of an already freed range is refused with EINVAL;
+ *   - a revoked page is still tracked, so the range check accepts it and a
+ *     syscall copy through it faults and is recovered by the user-copy fixup.
  *
  * Writes here always go through a syscall, never a direct store: ring 3 has
  * no page-fault handler on the kernel side, so a stray store into an unmapped
@@ -114,8 +116,9 @@ int main(void) {
         ok = three[PAGE] == 0x11 && three[3 * PAGE - 1] == 0x22;
     }
     if (ok) {
-        /* The trimmed front page is gone from this process's regions. */
-        ok = read(0, three, 1) == -EFAULT;
+        /* The trimmed front page is revoked but still tracked, so the range
+         * check lets this through and the copy itself is what faults. */
+        ok = write(1, three, 1) == -EFAULT;
     }
     result("partial munmap trims the front page", ok);
 
@@ -126,6 +129,21 @@ int main(void) {
         ok = munmap(three + PAGE, 2 * PAGE) == -1 && errno == EINVAL;
     }
     result("double munmap (EINVAL)", ok);
+
+    /* 6. A syscall copy through a revoked page. The range is still tracked, so
+     * validation accepts the pointer and the copy is what faults: the source
+     * side of write(2) and the destination side of read(2) both report EFAULT
+     * through the user-copy fixup instead of taking the machine down. */
+    ok = write(1, three + PAGE, 1) == -EFAULT;
+    if (ok) {
+        int fd = open("/etc/hostname", 0);
+        ok = fd >= 0;
+        if (ok) {
+            ok = read(fd, three + 2 * PAGE, 1) == -EFAULT;
+            close(fd);
+        }
+    }
+    result("revoked pages fault syscall copies (EFAULT)", ok);
 
     if (failures == 0) {
         say("mmapcheck: all mmap edges behaved\n");

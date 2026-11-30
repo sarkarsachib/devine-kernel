@@ -192,6 +192,30 @@ mod imp {
         }
     }
 
+    /// Which side of a user copy `rip` belongs to, for diagnostics: the source
+    /// page, the destination page, or the user page of the bare SMAP probe.
+    /// `USERCOPY_FIXUPS` lists the faulting addresses in that order, so the
+    /// entry index is the side.
+    pub fn fixup_side(rip: u64) -> Option<&'static str> {
+        let table = core::ptr::addr_of!(USERCOPY_FIXUPS) as *const u64;
+        let mut index = 0usize;
+        loop {
+            // SAFETY: the table is a static terminated by a zero entry.
+            let fault = unsafe { table.add(index).read() };
+            if fault == 0 {
+                return None;
+            }
+            if fault == rip {
+                return Some(match index / 2 {
+                    0 => "source",
+                    1 => "destination",
+                    _ => "user",
+                });
+            }
+            index += 2;
+        }
+    }
+
     pub fn copy_from_user(dst: &mut [u8], src: usize) -> Result<(), Errno> {
         if dst.is_empty() {
             return Ok(());
@@ -238,6 +262,10 @@ mod imp {
         None
     }
 
+    pub fn fixup_side(_rip: u64) -> Option<&'static str> {
+        None
+    }
+
     pub fn copy_from_user(dst: &mut [u8], src: usize) -> Result<(), Errno> {
         // SAFETY: the identity map makes every pointer linear on this target.
         unsafe { core::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), dst.len()) };
@@ -258,6 +286,6 @@ mod imp {
 pub static mut USERCOPY_SMAP_ACTIVE: u8 = 0;
 
 pub use imp::{
-    allow_user_access, copy_from_user, copy_to_user, fixup_for, forbid_user_access,
+    allow_user_access, copy_from_user, copy_to_user, fixup_for, fixup_side, forbid_user_access,
     set_smap_active, smap_probe,
 };

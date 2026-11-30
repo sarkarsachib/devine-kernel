@@ -250,8 +250,9 @@ fi
 
 # The mmap edges `stress` does not cover: MAP_FIXED onto free and occupied
 # frames, a fixed address inside kernel memory, a PROT_READ mapping refusing a
-# write, a partial munmap trimming the front of a mapping, and a double munmap.
-# Every case prints its own line, so one green summary line is not enough.
+# write, a partial munmap trimming the front of a mapping, a double munmap, and
+# a syscall copy through a revoked page. Every case prints its own line, so one
+# green summary line is not enough.
 send_line "mmapcheck"
 assert_line "mmapcheck: MAP_FIXED onto a free range: ok" "MAP_FIXED landing at the requested address"
 assert_line "mmapcheck: MAP_FIXED onto an occupied range (ENOMEM): ok" "MAP_FIXED refusing occupied frames"
@@ -260,6 +261,12 @@ assert_line "mmapcheck: MAP_FIXED below the mmap window (EINVAL): ok" "MAP_FIXED
 assert_line "mmapcheck: write into a read-only mapping (EFAULT): ok" "a PROT_READ mapping rejecting writes"
 assert_line "mmapcheck: partial munmap trims the front page: ok" "partial munmap trimming a mapping"
 assert_line "mmapcheck: double munmap (EINVAL): ok" "a double munmap being refused"
+assert_line "mmapcheck: revoked pages fault syscall copies (EFAULT): ok" "a syscall copy through a munmapped page reaching the fixup"
+# The boot self-test already produces one fixup line per side, so a second one
+# can only come from a real syscall whose copy hit a revoked page: the range
+# check passed and the fault, not the check, stopped the copy.
+assert_line_count "usercopy: fixup recovered a ring 0 fault on the source page" 2 "a syscall copy faulting on a revoked source page"
+assert_line_count "usercopy: fixup recovered a ring 0 fault on the destination page" 2 "a syscall copy faulting on a revoked destination page"
 assert_line "mmapcheck: all mmap edges behaved" "every mmap edge case passing"
 
 # Ring 3 fault containment: each child faults (page fault, write fault on a

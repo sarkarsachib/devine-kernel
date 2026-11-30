@@ -280,6 +280,13 @@ pub struct MmapRegion {
     pub start: u64,
     pub len: usize,
     pub writable: bool,
+    /// Set by `munmap`: the page table entries are no longer present, but the
+    /// range stays listed so the range check still accepts it. A copy through
+    /// it then gets past the check and faults, which is the fault the
+    /// user-copy fixup recovers. The frames stay reserved until the process is
+    /// gone, because a leaf that is not present must never be handed to another
+    /// owner while this address space still names it.
+    pub revoked: bool,
 }
 
 impl MmapRegion {
