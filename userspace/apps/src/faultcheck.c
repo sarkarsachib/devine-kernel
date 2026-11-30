@@ -28,6 +28,10 @@
 #define SIGFPE 8
 #define SIGSEGV 11
 
+/* POSIX wait-status decoding, matching userspace/libc/src/libc.c. */
+#define WIFEXITED(st) (((st) & 0x7f) == 0)
+#define EXIT_CODE(st) (((st) >> 8) & 0xff)
+
 /* Above the 4 GiB the boot stub identity-maps, so the page table entries are
  * genuinely absent rather than merely lacking the USER bit. */
 #define UNMAPPED ((volatile unsigned char *)0x200000000UL)
@@ -114,6 +118,25 @@ static void run_case(const char *what, void (*body)(void), int want_signal) {
     result(what, got == pid && signal == want_signal);
 }
 
+/* A normal exit is packed as `code << 8`, so its low seven bits stay clear and
+ * it can never be read as a killing signal. exit(7) would be indistinguishable
+ * from death by signal 7 if the kernel stored the code raw. */
+static void check_exit_status(void) {
+    int pid = fork();
+    if (pid < 0) {
+        result("normal exit code", 0);
+        return;
+    }
+    if (pid == 0) {
+        exit(7);
+    }
+
+    int status = 0;
+    int got = waitpid(pid, &status);
+    result("normal exit code is not a signal",
+           got == pid && WIFEXITED(status) && EXIT_CODE(status) == 7);
+}
+
 int main(void) {
     run_case("store to an unmapped address", fault_unmapped, SIGSEGV);
     run_case("store into a read-only mapping", fault_read_only, SIGSEGV);
@@ -121,6 +144,8 @@ int main(void) {
     run_case("privileged instruction", fault_general_protection, SIGSEGV);
     run_case("divide by zero", fault_divide_error, SIGFPE);
     run_case("invalid opcode", fault_invalid_opcode, SIGILL);
+
+    check_exit_status();
 
     if (failures == 0) {
         say("faultcheck: all ring 3 faults contained\n");

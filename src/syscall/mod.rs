@@ -512,7 +512,9 @@ pub extern "C" fn syscall_handler(
 
 fn sys_exit(args: SyscallArgs) -> SyscallResult {
     let (tid, thread) = current_thread_snapshot()?;
-    finalize_thread(tid, thread, args.a1);
+    // Pack the code like a POSIX wait status: the low seven bits must stay
+    // zero for a normal exit so it can never be read as a killing signal.
+    finalize_thread(tid, thread, args.a1 << 8);
     #[cfg(target_arch = "x86_64")]
     crate::userspace::switch::switch_after_exit();
     Ok(args.a1)

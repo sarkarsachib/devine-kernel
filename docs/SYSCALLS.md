@@ -105,7 +105,7 @@ The authoritative table is in `src/syscall/mod.rs` (search for `SYSCALL_TABLE`).
 | 0 | `exit` | implemented — terminates the calling thread |
 | 1 | `fork` | implemented — copies the current process |
 | 2 | `exec` | implemented — loads an ELF from the kernel's embedded program registry |
-| 3 | `wait` | implemented — blocks on a child, returns its pid and status |
+| 3 | `wait` | implemented — blocks on a child, returns its pid and writes a POSIX-style status word to the optional pointer: a normal exit packs its code into bits 8-15 (`status & 0x7f == 0`), a fault death puts its signal number in the low seven bits |
 | 4 | `getpid` | implemented — returns the numeric pid |
 | 5 | `mmap` | implemented — anonymous only (`MAP_ANONYMOUS`, offset 0): allocates contiguous frames, zeroes them, maps them user-accessible with the requested `PROT_` flags and tracks the region; range is `[0x0200_0000, 0x1_0000_0000)` |
 | 6 | `munmap` | implemented — unmaps a tracked region from its base, revokes ring 3 access and returns the frames to the allocator; a larger length trims the region's front |

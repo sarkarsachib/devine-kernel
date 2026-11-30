@@ -1300,6 +1300,15 @@ static int read_line(char *buf, size_t cap) {
 static int wait_status(int pid, int *status) {
     int st = 0;
     int r = waitpid(pid, &st);
+    /* The kernel packs a normal exit code into bits 8-15, so bits 0-6 are zero
+     * for a clean exit and hold the signal number otherwise. The shell works in
+     * plain exit codes: unwrap a clean exit and reduce a signal death to the
+     * signal number, keeping it nonzero. */
+    if ((st & 0x7f) == 0) {
+        st = (st >> 8) & 0xff;
+    } else {
+        st = st & 0x7f;
+    }
     if (status) {
         *status = st;
     }

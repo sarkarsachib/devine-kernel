@@ -97,20 +97,19 @@ word: SIGFPE (8) for `#DE`, SIGILL (4) for `#UD`, SIGSEGV (11) for `#GP` and
 `#PF`. Those are exactly the bits `WIFSIGNALED`/`WTERMSIG` in
 `userspace/libc/src/libc.c` read.
 
-Normal exits are not packed the same way: `sys_exit` stores the caller's code
-raw. So `status & 0x7f == 0` only holds when that code has zero low seven bits
-(0, 128, …). `exit(1)` therefore looks like a signal-1 death to the low-byte
-macros, and libc's `wait_status_exit_code` (`status >> 8 & 0xff`) always returns
-0. The shell reads the whole word (`st == 0`, `st != 0`), so its success tests
-work; what does not work is telling a nonzero exit code apart from a signal
-whose number happens to match. Fixing that means the usual `code << 8` packing
-in `sys_exit`, which is exit-status ABI work, not fault containment.
+A normal exit is packed the same way: `sys_exit` stores `code << 8`, so a clean
+exit always has `status & 0x7f == 0` and `WIFEXITED` is true. The code itself
+stays recoverable through `status >> 8 & 0xff` (`wait_status_exit_code` in
+`userspace/libc/src/libc.c`), and a nonzero code can never be mistaken for a
+killing signal. `WIFSIGNALED`/`WTERMSIG` are unchanged.
 
 `/usr/bin/faultcheck` is the probe. It forks one child per case — a store above
 the 4 GiB identity map, a store into a `PROT_READ` mapping, a jump into a
 non-executable page, `cli` at CPL 3, a divide by zero and `ud2` — and asserts
 that each `waitpid` reports the expected signal. A case whose access is wrongly
-permitted exits 0 and fails its line, so the probe cannot pass vacuously.
+permitted exits 0 and fails its line, so the probe cannot pass vacuously. A
+seventh case exits normally with code 7 and checks the parent sees
+`WIFEXITED` with code 7 rather than a signal death.
 `tests/qemu_syscall_smoke.sh` runs it and asserts one line per case plus the
 summary. The mechanism is x86_64-only: `mark_user` and the exception gates are
 x86_64 code with no arm64 equivalent yet.

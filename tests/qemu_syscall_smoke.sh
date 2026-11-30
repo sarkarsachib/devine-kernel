@@ -247,6 +247,7 @@ assert_line "faultcheck: call into a non-executable page: ok" "a ring 3 NX execu
 assert_line "faultcheck: privileged instruction: ok" "a ring 3 general protection fault"
 assert_line "faultcheck: divide by zero: ok" "a ring 3 divide error"
 assert_line "faultcheck: invalid opcode: ok" "a ring 3 invalid opcode"
+assert_line "faultcheck: normal exit code is not a signal: ok" "a normal exit code not being reported as a signal"
 assert_line "faultcheck: all ring 3 faults contained" "every ring 3 fault being contained"
 
 # Every external command forks and execs, and its syscalls must not leave a
